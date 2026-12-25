@@ -2577,7 +2577,8 @@ class AffinityPlugin(MaiBotPlugin):
         """按称呼、账号或 person_id 找人，返回 (人物, 错误说明)。
 
         名字对得上不止一个人时谁也不选，否则分数和笔记会记到另一个人头上。
-        在群里，若其中恰好一人留有本群的名片记录，就是 ta。
+        在群里，若其中恰好一人的本群名片就是这个名字，那就是 ta。有别的名片不算：
+        没设名片的人在群里显示的是昵称，宿主也不给 ta 记名片。
         """
         name = _normalize_person_target(name)
         people = await self._known_people()
@@ -2598,14 +2599,18 @@ class AffinityPlugin(MaiBotPlugin):
             here = [
                 info
                 for info in matches
-                if any(group == group_id for group, _ in _parse_group_cardname_entries(info.get("group_cardname")))
+                if any(
+                    group == group_id and _names_equal(card, name)
+                    for group, card in _parse_group_cardname_entries(info.get("group_cardname"))
+                )
             ]
             if len(here) == 1:
                 matches = here
         if len(matches) > 1:
+            card_hint = "或 ta 在本群的群名片" if group_id else ""
             return None, (
                 f"叫「{name}」的人不止一个，分不清是哪一位，什么都没有做。"
-                "请改用对方的账号（QQ 号）；用命令时也可以 @ 对方，或引用 ta 的消息。"
+                f"请改用对方的账号（QQ 号）{card_hint}；用命令时也可以 @ 对方。"
             )
         if matches:
             ref = await self._enrich_person(str(matches[0]["person_id"]), "", "")

@@ -1368,7 +1368,7 @@ def test_recent_chat_needs_the_person_among_senders() -> None:
 
 
 def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
-    """重名时谁也不改、谁的卡也不发，并说明该给什么；在群里，能认出本群恰好一人就是 ta。"""
+    """重名时谁也不改、谁的卡也不发，并说明该给什么；在群里，恰好一人的本群名片就是这个名字时认作 ta。"""
     people = [
         _person("10001", "小明", cards={"g1": "小明"}),
         _person("10002", "小明", cards={"g2": "明哥"}),
@@ -1390,13 +1390,14 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
         return "".join(users), answer["content"]
 
     async def run() -> None:
-        for target, group_id in (("小明", ""), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1")):
+        # g2 里 10002 的名片是「明哥」，在那里叫「小明」的是没设名片的另一位：谁也不能选
+        for target, group_id in (("小明", ""), ("小明", "g2"), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1")):
             user_id, answer = await changed(target, group_id)
             assert user_id == "", f"{target} 重名，却改了 {user_id}"
             assert "账号" in answer and "不止一个" in answer, answer
+            assert ("本群的群名片" in answer) == bool(group_id) and "引用" not in answer, answer
         for target, group_id, expected in (
             ("小明", "g1", "10001"),
-            ("小明", "g2", "10002"),
             ("小红", "g1", "10003"),  # 别的群里的名片在这个群不算称呼
             ("明哥", "", "10002"),
             ("kes", "", "10006"),
