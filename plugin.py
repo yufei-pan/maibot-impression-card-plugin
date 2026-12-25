@@ -3167,12 +3167,9 @@ class AffinityPlugin(MaiBotPlugin):
     async def _description_for_card(self, ref: PersonRef, record: AffinityRecord) -> str:
         desc_cfg = self.config.description
         size_limit = _eint(desc_cfg.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1)
-        persistent = _ebool(desc_cfg.persistent_impression, DEFAULT_PERSISTENT_IMPRESSION)
         text = record.description.strip()
         if not text:
             return "（这个人还很神秘，暂无印象。）"
-        if not persistent:
-            return text
         if len(text) <= size_limit:
             return text
         try:

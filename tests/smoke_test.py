@@ -1636,6 +1636,22 @@ def test_tools_say_that_a_group_needs_a_target() -> None:
     print("ok: tools say that a group needs a target")
 
 
+def test_the_card_note_is_cut_to_size_without_persistence() -> None:
+    """persistent_impression 关掉时，精简没成功的长笔记在卡面上也要截到 size_limit。"""
+    inst = _plugin_on(_FakeHost(people=[_person("10001", "小明")], reply=None))
+    inst.config.description.persistent_impression = False
+    inst.config.description.size_limit = 16
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001")
+        record = inst._new_record(ref)
+        record.description = "很长的笔记" * 10
+        assert await inst._description_for_card(ref, record) == affinity._truncate_text(record.description, 16, "chars")
+
+    asyncio.run(run())
+    print("ok: the card note is cut to size without persistence")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1707,6 +1723,7 @@ def main() -> None:
     test_only_the_card_text_leaves_with_a_card()
     test_a_card_is_sent_only_when_the_host_took_it()
     test_tools_say_that_a_group_needs_a_target()
+    test_the_card_note_is_cut_to_size_without_persistence()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
