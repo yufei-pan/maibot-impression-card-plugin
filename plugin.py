@@ -2132,7 +2132,8 @@ def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
     文字之前对机器人自己（``account_id``）的 @ 不算：那是在叫它，例如「@麦麦 /卡片」；
     「/卡片 @麦麦」查的才是它。
 
-    引用回复不看：宿主把「[回复了X的消息: …]」拼在正文最前面，引用着发的命令匹配不上，到不了插件。
+    引用回复不看：适配器把引用段放在最前，宿主照顺序把「[回复了X的消息: …]」拼在正文开头，
+    引用着发的命令匹配不上，到不了插件。
     """
     msg = kwargs.get("message")
     if not isinstance(msg, Mapping):
