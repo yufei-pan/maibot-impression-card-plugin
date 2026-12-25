@@ -2663,6 +2663,24 @@ class AffinityPlugin(MaiBotPlugin):
         )
         return ref
 
+    async def _unless_now_somebody_elses(self, ref: PersonRef, name: str) -> str:
+        """ta 以前用过的名字（建档时的别名、档案里存过的名字）现在归了别人，就不能再算 ta 的：返回空串。"""
+        name = name.strip()
+        current = (ref.person_name, ref.user_nickname, *ref.group_cardnames)
+        if not name or any(_names_equal(name, own) for own in current):
+            return name
+        # 别人现在的别名只能这样查，PersonInfo 表里的停在建档时
+        holder = await self.ctx.person.get_id_by_name(name)
+        if isinstance(holder, str) and holder and holder != ref.person_id:
+            return ""
+        taken = any(
+            _names_equal(name, other)
+            for info in await self._known_people()
+            if info.get("person_id") != ref.person_id
+            for other in _names_of_person(info)
+        )
+        return "" if taken else name
+
     async def _current_alias(self, person_id: str) -> str:
         """麦麦现在给 ta 起的别名，读不到时返回空串。
 
@@ -3682,7 +3700,8 @@ class AffinityPlugin(MaiBotPlugin):
             if not recent_chat:
                 # 微调只有最近聊天这一个依据；ta 没说话就没有可调的。
                 return NudgeOutcome(record=existing, applied=[], note_changed=False)
-            stored_display_name = str(existing.display_name or "").strip()
+            stored_display_name = await self._unless_now_somebody_elses(ref, str(existing.display_name or ""))
+            ref.registered_name = await self._unless_now_somebody_elses(ref, ref.registered_name)
             prompt = _render(
                 template,
                 nickname=nickname,
@@ -3751,7 +3770,10 @@ class AffinityPlugin(MaiBotPlugin):
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
     ) -> Optional[dict[str, Any]]:
         """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。"""
-        stored_display_name = str(existing.display_name or "").strip() if existing else ""
+        stored_display_name = await self._unless_now_somebody_elses(
+            ref, str(existing.display_name or "") if existing else ""
+        )
+        ref.registered_name = await self._unless_now_somebody_elses(ref, ref.registered_name)
         await self._load_memory_for_generation(ref, stored_display_name)
         cold = self.config.cold_start
         task_name = _estr(cold.model, DEFAULT_COLD_START_MODEL)
@@ -4228,7 +4250,8 @@ def _parse_memory_points(raw: Any) -> list[str]:
 def _identifying_names(ref: PersonRef, *, stored_display_name: str = "") -> list[str]:
     """能在一句话里认出这个人的称呼和账号；既用来检索长期记忆，也用来挑出说到 ta 的条目。
 
-    单字称呼不算：「安」会命中「晚安」「安静」，看不出是不是在说 ta。
+    字母、数字或汉字不足两个的称呼不算：「安」会命中「晚安」「安静」，「。。」会命中任何带省略的话，
+    看不出是不是在说 ta。
     """
     names: list[str] = []
     seen: set[str] = set()
@@ -4242,7 +4265,7 @@ def _identifying_names(ref: PersonRef, *, stored_display_name: str = "") -> list
         ref.user_id,
     ):
         name = value.strip()
-        if len(name) < 2 or name.casefold() in seen:
+        if sum(ch.isalnum() for ch in name) < 2 or name.casefold() in seen:
             continue
         seen.add(name.casefold())
         names.append(name)

@@ -1770,6 +1770,45 @@ def test_the_prompts_forbid_making_things_up() -> None:
     print("ok: the prompts forbid making things up")
 
 
+def test_only_names_that_can_point_at_the_person_are_searched() -> None:
+    """符号拼的称呼认不出人；ta 以前用过、现在归了别人的名字不能再拿来认 ta。"""
+    signs = affinity.PersonRef(
+        person_id="p", platform="qq", user_id="99", user_nickname="。。", person_name="……",
+        group_cardnames=["❤️", "A.", "7号"],
+    )
+    assert affinity._identifying_names(signs) == ["7号", "99"]
+
+    def prompts(nickname_of_other: str = "小刚", alias_of_third: str = "小红") -> tuple[str, str]:
+        """刷新和微调的提示词。ta 建档时别名「阿明」、卡片存的是「旧名」，现在叫「明哥」。"""
+        host = _FakeHost(
+            people=[_person("10001", "小明", name="阿明"), _person("10002", nickname_of_other), _person("10003", "小红")],
+            memories=["旧名爱吃香菜", "阿明养了一只橘猫"],
+            messages=[("10001", "小明", "在")],
+        )
+        host.aliases.update({"pid-10001": "明哥", "pid-10003": alias_of_third})
+        inst = _plugin_on(host)
+
+        async def run() -> None:
+            ref = await inst._person_from_user("qq", "10001")
+            record = inst._new_record(ref)
+            record.display_name = "旧名"
+            await inst._store.upsert(record)
+            await inst._refresh_record(ref, "s1")
+            await inst._nudge_record(ref, "s1")
+
+        asyncio.run(run())
+        refresh, nudge = host.prompts
+        return refresh, nudge
+
+    refresh, nudge = prompts()
+    assert "旧名爱吃香菜" in refresh and "阿明养了一只橘猫" in refresh and "旧名" in nudge and "阿明" in nudge
+    refresh, nudge = prompts(nickname_of_other="旧名")
+    assert "旧名" not in refresh and "旧名" not in nudge and "阿明养了一只橘猫" in refresh
+    refresh, nudge = prompts(alias_of_third="阿明")  # 别人改名改成了它，只有现在的别名里查得到
+    assert "阿明" not in refresh and "阿明" not in nudge and "旧名爱吃香菜" in refresh
+    print("ok: only names that can point at the person are searched")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1846,6 +1885,7 @@ def main() -> None:
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
     test_the_prompts_forbid_making_things_up()
+    test_only_names_that_can_point_at_the_person_are_searched()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
