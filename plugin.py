@@ -496,6 +496,10 @@ def _score_guidance_text(
 
 _SCORE_GUIDANCE_FOR_TOOLS = _score_guidance_text()
 
+# 群聊里宿主不告诉工具是谁在说话（user_id 为空），只有私聊能从会话得知对方是谁。
+_TARGET_PARAM_DESCRIPTION = "对象：QQ 号(user_id)、昵称、别名或群名片；群聊里必须写明，只有私聊可省略（=对方）"
+_CARD_NOT_SENT = "印象卡片没有发出去：宿主没能把它送到聊天里。"
+
 
 def _fmt_delta(value: float) -> str:
     """带符号格式化增量。"""
@@ -550,11 +554,18 @@ def _extract_json_object(text: str) -> Optional[dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _coerce_float(value: Any, default: float) -> float:
+def _finite_number(value: Any) -> Optional[float]:
+    """转成有限的数；转不了或是 inf / nan 时返回 None。这两种值写进档案，卡片和提醒就都画不出来了。"""
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _coerce_float(value: Any, default: float) -> float:
+    number = _finite_number(value)
+    return default if number is None else number
 
 
 def should_light_nudge_on_card(*, enabled: bool, has_record: bool) -> bool:
@@ -584,13 +595,9 @@ def parse_nudge_payload(
             name = str(key).strip()
             if name not in allowed_keys:
                 continue
-            if not _is_number(value):
-                try:
-                    num = float(value)
-                except (TypeError, ValueError):
-                    continue
-            else:
-                num = float(value)
+            num = _finite_number(value)
+            if num is None:
+                continue
             if max_abs_delta > 0:
                 limit = float(max_abs_delta)
                 num = max(-limit, min(limit, num))
@@ -1825,8 +1832,8 @@ class AffinityStore:
             platform=row[1] or "",
             user_id=row[2] or "",
             display_name=row[3] or "",
-            total=float(row[4]) if row[4] is not None else DEFAULT_SCORE,
-            scores={str(k): float(v) for k, v in scores.items() if _is_number(v)},
+            total=_coerce_float(row[4], DEFAULT_SCORE),
+            scores={str(k): number for k, v in scores.items() if (number := _finite_number(v)) is not None},
             description=row[6] or "",
             updated_at=float(row[7]) if row[7] is not None else 0.0,
         )
@@ -1919,10 +1926,6 @@ class AffinityStore:
 
     async def upsert_proactive_last_fired(self, stream_id: str, last_fired_at: float) -> None:
         await asyncio.to_thread(self._upsert_proactive_last_fired_sync, stream_id, last_fired_at)
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 # --------------------------------------------------------------------------- #
@@ -2090,7 +2093,7 @@ def _caller_identity(kwargs: dict[str, Any]) -> tuple[str, str, str]:
     """解析触发者身份，返回 (platform, user_id, group_id)。
 
     Host 的工具 / 命令执行器会把 ``platform`` / ``user_id`` / ``group_id`` 作为
-    顶层参数传入（工具场景下 ``user_id`` 即当前正在与之对话的发言者）；
+    顶层参数传入；工具在私聊里拿到的 ``user_id`` 是对方，在群聊里是空的。
     兜底再从 message 字典的 ``message_info`` 取。
     """
     platform = str(kwargs.get("platform") or "").strip()
@@ -2740,16 +2743,16 @@ class AffinityPlugin(MaiBotPlugin):
     async def _resolve_target(self, target: str, kwargs: dict[str, Any]) -> tuple[Optional[PersonRef], str]:
         """把工具/命令里的 target 解析成 PersonRef。
 
-        target 可为：空（取当前发言者）、纯数字（user_id）、昵称 / 别名 / 群名片 / person_name / person_id。
+        target 可为：空（私聊的对方）、纯数字（user_id）、昵称 / 别名 / 群名片 / person_name / person_id。
         """
         platform, caller_uid, group_id = _caller_identity(kwargs)
         target = str(target or "").strip()
 
         if not target:
             if not caller_uid:
-                return None, "没有指定对象，也拿不到当前发言者身份。"
+                return None, "没有指定对象。群聊里必须在 target 写明是谁（QQ 号、昵称、别名或群名片）。"
             ref = await self._person_from_user(platform, caller_uid)
-            return (ref, "") if ref else (None, "找不到当前发言者的人物信息。")
+            return (ref, "") if ref else (None, "找不到对方的人物信息。")
 
         if target.isdigit():
             ref = await self._person_from_user(platform, target)
@@ -2785,13 +2788,13 @@ class AffinityPlugin(MaiBotPlugin):
         description=(
             "给某个人的好感度或某个子项维度加分 / 减分（delta 可为负）。"
             "这是一个欢乐向的设定，可凭你的主观态度调整。"
-            "target 传对方的 QQ 号（user_id）或名字；不传则默认当前发言者。"
+            "target 传对方的 QQ 号（user_id）或名字；群聊里必须写明，只有私聊可以不传（=对方）。"
             "dimension 传 'total'（好感度整体评分，独立于各维度）或某个维度 key；不传默认 total。"
             f"{_SCORE_GUIDANCE_FOR_TOOLS} "
             "调整后会按配置以【系统通知】播报，并返回该项的新数值。"
         ),
         parameters=[
-            _param("target", ToolParamType.STRING, "对象：QQ号(user_id) 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
             _param("dimension", ToolParamType.STRING, "'total' 或维度 key；省略=total", False),
             _param("delta", ToolParamType.FLOAT, "增量，可正可负", True),
             _param("reason", ToolParamType.STRING, "变动缘由（会出现在系统通知里）", False),
@@ -2808,10 +2811,12 @@ class AffinityPlugin(MaiBotPlugin):
         ref, error = await self._resolve_target(target, kwargs)
         if error or ref is None:
             return {"content": error or "解析对象失败。"}
-        delta_value = _coerce_float(delta, 0.0)
         dim_key, dim_label, dim_error = self._resolve_dimension(dimension)
         if dim_error:
             return {"content": dim_error}
+        delta_value = _finite_number(delta)
+        if delta_value is None:
+            return {"content": "delta 必须是一个有限的数字，分数没有改动。"}
 
         new_value = await self._apply_delta(ref, dim_key, delta_value)
         await self._maybe_notify(ref, dim_key, dim_label, delta_value, new_value, reason, kwargs)
@@ -2829,7 +2834,7 @@ class AffinityPlugin(MaiBotPlugin):
             f"target、dimension 规则同 adjust_score。{_SCORE_GUIDANCE_FOR_TOOLS}"
         ),
         parameters=[
-            _param("target", ToolParamType.STRING, "对象：QQ号(user_id) 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
             _param("dimension", ToolParamType.STRING, "'total' 或维度 key；省略=total", False),
             _param("value", ToolParamType.FLOAT, "要设定的数值", True),
             _param("reason", ToolParamType.STRING, "变动缘由（会出现在系统通知里）", False),
@@ -2846,10 +2851,12 @@ class AffinityPlugin(MaiBotPlugin):
         ref, error = await self._resolve_target(target, kwargs)
         if error or ref is None:
             return {"content": error or "解析对象失败。"}
-        new_value = _coerce_float(value, self._default_score)
         dim_key, dim_label, dim_error = self._resolve_dimension(dimension)
         if dim_error:
             return {"content": dim_error}
+        new_value = _finite_number(value)
+        if new_value is None:
+            return {"content": "value 必须是一个有限的数字，分数没有改动。"}
 
         old_value, applied = await self._set_value(ref, dim_key, new_value)
         delta = applied - old_value
@@ -2968,7 +2975,7 @@ class AffinityPlugin(MaiBotPlugin):
         ),
         parameters=[
             _param("content", ToolParamType.STRING, "要追加的简介文字", True),
-            _param("target", ToolParamType.STRING, "对象：QQ号 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
         ],
     )
     async def append_impression(self, content: str, target: str = "", **kwargs: Any) -> dict[str, str]:
@@ -2987,7 +2994,7 @@ class AffinityPlugin(MaiBotPlugin):
         ),
         parameters=[
             _param("content", ToolParamType.STRING, "新的完整简介", True),
-            _param("target", ToolParamType.STRING, "对象：QQ号 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
         ],
     )
     async def rewrite_impression(self, content: str, target: str = "", **kwargs: Any) -> dict[str, str]:
@@ -3180,7 +3187,7 @@ class AffinityPlugin(MaiBotPlugin):
             "库中没有该人时会先冷启动生成。"
         ),
         parameters=[
-            _param("target", ToolParamType.STRING, "对象：QQ号 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
         ],
     )
     async def get_impression_detail(self, target: str = "", **kwargs: Any) -> dict[str, str]:
@@ -3200,7 +3207,7 @@ class AffinityPlugin(MaiBotPlugin):
             f"{_SCORE_GUIDANCE_FOR_TOOLS}"
         ),
         parameters=[
-            _param("target", ToolParamType.STRING, "对象：QQ号 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
         ],
     )
     async def refresh_impression(self, target: str = "", **kwargs: Any) -> dict[str, str]:
@@ -3224,7 +3231,7 @@ class AffinityPlugin(MaiBotPlugin):
             "target 规则同 adjust_score。"
         ),
         parameters=[
-            _param("target", ToolParamType.STRING, "对象：QQ号 或 名字；省略=当前发言者", False),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
         ],
     )
     async def nudge_impression(self, target: str = "", **kwargs: Any) -> dict[str, str]:
@@ -3265,17 +3272,12 @@ class AffinityPlugin(MaiBotPlugin):
             "适合在对话中你想主动展示、介绍或总结某人对你的印象档案时使用，"
             "例如对方询问印象、聊到好感相关话题、或你想用卡片回应互动。"
             "target 传 QQ 号、平台昵称、你给的别名（person_name）、群名片或 person_id；"
-            "省略则发给当前发言者。"
+            "群聊里必须写明，只有私聊可以省略（=对方）。"
             "若库中尚无该人档案会先冷启动生成；可选 refresh_first 在发送前重算分值与简介。"
             "可选 radar_top_n 覆盖雷达图显示的维度数量（留空或 0 则用配置 radar_top_n）。"
         ),
         parameters=[
-            _param(
-                "target",
-                ToolParamType.STRING,
-                "对象：QQ号、昵称、别名(person_name)、群名片或 person_id；省略=当前发言者",
-                False,
-            ),
+            _param("target", ToolParamType.STRING, _TARGET_PARAM_DESCRIPTION, False),
             _param(
                 "refresh_first",
                 ToolParamType.BOOLEAN,
@@ -3306,11 +3308,11 @@ class AffinityPlugin(MaiBotPlugin):
         try:
             if refresh_first:
                 await self._refresh_record(ref, stream_id)
-            radar_error = await self._generate_and_send_card(
+            card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n=radar_top_n or None
             )
-            if radar_error:
-                return {"content": radar_error}
+            if card_error:
+                return {"content": f"印象已刷新，但{card_error}" if refresh_first else card_error}
         except Exception as exc:
             self.ctx.logger.error("send_impression_card 失败: %s", exc, exc_info=True)
             return {"content": "发送印象卡片时出错了……"}
@@ -3332,12 +3334,14 @@ class AffinityPlugin(MaiBotPlugin):
         *,
         dims: Optional[list[tuple[str, float]]] = None,
         scale_note: bool = False,
+        note: Optional[str] = None,
     ) -> str:
         """渲染好感度档案 Markdown。
 
         dims 为 None 时列出全部维度；传入 (label, value) 列表则只列出这些维度
         （用于让文字与卡片雷达图展示的维度保持一致）。
         scale_note=True 时附上评分尺度说明，给 LLM 提供量纲上下文。
+        note 为 None 时写出库里的整本笔记；随卡片发出去的文字要传卡面上的那段。
         """
         lines = [f"## {ref.display_name} 的{self._total_label}档案"]
         if ref.user_nickname and ref.user_nickname != ref.display_name:
@@ -3365,7 +3369,7 @@ class AffinityPlugin(MaiBotPlugin):
             lines.append(f"| {label} | {_fmt_num(value)} |")
         lines.append("")
         lines.append("**印象简介：**")
-        lines.append(record.description.strip() or "（暂无）")
+        lines.append(note or record.description.strip() or "（暂无）")
         return "\n".join(lines)
 
     async def _inject_impression_context(
@@ -3374,25 +3378,31 @@ class AffinityPlugin(MaiBotPlugin):
         ref: PersonRef,
         record: AffinityRecord,
         radar_dims: list[tuple[str, float]],
+        note: str,
+        *,
+        sent: bool,
     ) -> None:
-        """向麦麦的 Maisaka 上下文注入刚发送的印象卡片 Markdown 摘要。
+        """向麦麦的 Maisaka 上下文注入刚发送的印象卡片 Markdown 摘要；没发出去就照实说。
 
         只列出卡片雷达图实际展示的维度，与图保持一致；并附评分尺度说明。
         这只是背景信息，不需要刻意提起。
         """
-        if not stream_id:
-            return
-        markdown = self._render_detail_markdown(ref, record, dims=radar_dims, scale_note=True)
-        body = (
-            f"[系统·印象卡片] 你刚刚向用户发送了关于「{ref.display_name}」的印象卡片，"
-            "以下为卡片中的分值与简介，仅作背景信息留存、无需特意提起，对方主动问及时再参考：\n\n"
-            f"{markdown}"
-        )
+        if sent:
+            markdown = self._render_detail_markdown(ref, record, dims=radar_dims, scale_note=True, note=note)
+            body = (
+                f"[系统·印象卡片] 你刚刚向用户发送了关于「{ref.display_name}」的印象卡片，"
+                "以下为卡片中的分值与简介，仅作背景信息留存、无需特意提起，对方主动问及时再参考：\n\n"
+                f"{markdown}"
+            )
+            visible_text = f"已发送 {ref.display_name} 的印象卡片"
+        else:
+            body = f"[系统·印象卡片] 关于「{ref.display_name}」的印象卡片没有发出去，对方没有看到。"
+            visible_text = f"{ref.display_name} 的印象卡片没有发出去"
         try:
             await self.ctx.maisaka.context.append(
                 stream_id=stream_id,
                 segments=[{"type": "text", "content": body}],
-                visible_text=f"已发送 {ref.display_name} 的印象卡片",
+                visible_text=visible_text,
                 source_kind="plugin:com.0-hz.impression-card",
             )
         except Exception as exc:
@@ -3422,13 +3432,13 @@ class AffinityPlugin(MaiBotPlugin):
                     has_record=existing is not None,
                 ):
                     await self._nudge_record(ref, stream_id)
-            radar_error = await self._generate_and_send_card(
+            card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n_spec=radar_top_n_spec
             )
-            if radar_error:
+            if card_error:
                 if stream_id:
-                    await self.ctx.send.text(radar_error, stream_id)
-                return False, radar_error, 2
+                    await self.ctx.send.text(card_error, stream_id)
+                return False, card_error, 2
         except Exception as exc:
             self.ctx.logger.error("生成印象卡片失败: %s", exc, exc_info=True)
             if stream_id:
@@ -3469,13 +3479,13 @@ class AffinityPlugin(MaiBotPlugin):
             return False, error or "解析对象失败", 2
         try:
             await self._refresh_record(ref, stream_id)
-            radar_error = await self._generate_and_send_card(
+            card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n_spec=radar_top_n_spec
             )
-            if radar_error:
+            if card_error:
                 if stream_id:
-                    await self.ctx.send.text(radar_error, stream_id)
-                return False, radar_error, 2
+                    await self.ctx.send.text(card_error, stream_id)
+                return False, card_error, 2
         except Exception as exc:
             self.ctx.logger.error("刷新印象卡片失败: %s", exc, exc_info=True)
             if stream_id:
@@ -3834,14 +3844,15 @@ class AffinityPlugin(MaiBotPlugin):
         radar_top_n: Optional[int] = None,
         radar_top_n_spec: str = "",
     ) -> Optional[str]:
-        """生成并发送印象卡片。成功返回 None，雷达参数错误时返回用户可见说明。"""
+        """生成并发送印象卡片。发出去了返回 None，否则返回用户可见的说明。"""
         if not stream_id:
-            return None
+            return _CARD_NOT_SENT
         record = await self._load_or_create(ref, stream_id)
         top_n, radar_error = self._resolve_radar_top_n(radar_top_n_spec, override=radar_top_n)
         if radar_error:
             return radar_error
         radar_dims = self._top_dimensions(record, top_n=top_n)
+        note = await self._description_for_card(ref, record)
         img_cfg = self.config.image
 
         # 头像决定是否出动图：头像本身是动图（且开启）→ 卡片做成动图；否则静态单张。
@@ -3873,7 +3884,7 @@ class AffinityPlugin(MaiBotPlugin):
             else:
                 avatar_html = self._static_avatar_html(ref, avatar_bytes, avatar_frames)
             html = _wrap_card_html_for_render(
-                await self._build_card_html(ref, record, avatar_html, radar_dims=radar_dims)
+                await self._build_card_html(ref, record, avatar_html, note, radar_dims=radar_dims)
             )
             render_result = await self.ctx.render.html2png(
                 html,
@@ -3888,13 +3899,13 @@ class AffinityPlugin(MaiBotPlugin):
             self.ctx.logger.warning("卡片渲染失败，回退文字版: %s", exc)
 
         if not base_png:
-            await self.ctx.send.text(
+            sent = await self.ctx.send.text(
                 "（图片渲染暂不可用，先用文字版档案。Host 浏览器环境就绪后即可出图。）\n\n"
-                + self._render_detail_markdown(ref, record, dims=radar_dims, scale_note=True),
+                + self._render_detail_markdown(ref, record, dims=radar_dims, scale_note=True, note=note),
                 stream_id,
             )
-            await self._inject_impression_context(stream_id, ref, record, radar_dims)
-            return None
+            await self._inject_impression_context(stream_id, ref, record, radar_dims, note, sent=bool(sent))
+            return None if sent else _CARD_NOT_SENT
 
         bg = _estr(img_cfg.background_color, DEFAULT_BACKGROUND_COLOR)
         webp_q = _eint(img_cfg.webp_quality, DEFAULT_WEBP_QUALITY, minimum=1)
@@ -3921,11 +3932,11 @@ class AffinityPlugin(MaiBotPlugin):
 
         out_b64 = b64encode(encoded).decode("ascii")
         if _ebool(img_cfg.send_as_emoji, DEFAULT_SEND_AS_EMOJI):
-            await self.ctx.send.emoji(out_b64, stream_id)
+            sent = await self.ctx.send.emoji(out_b64, stream_id)
         else:
-            await self.ctx.send.image(out_b64, stream_id)
-        await self._inject_impression_context(stream_id, ref, record, radar_dims)
-        return None
+            sent = await self.ctx.send.image(out_b64, stream_id)
+        await self._inject_impression_context(stream_id, ref, record, radar_dims, note, sent=bool(sent))
+        return None if sent else _CARD_NOT_SENT
 
     def _card_kwargs_with_radar_top_n(self, kwargs: dict[str, Any]) -> tuple[dict[str, Any], str]:
         patched = dict(kwargs)
@@ -3971,7 +3982,7 @@ class AffinityPlugin(MaiBotPlugin):
                 "麦麦工具：",
                 "· nudge_impression — 用较小近期聊天对已有档案做增量微调（立即返回，LLM 在后台；无档案时不要调用）",
                 "· send_impression_card：",
-                "· target — 对象（可省略）",
+                "· target — 对象（群聊里必填，私聊可省略）",
                 "· refresh_first — 发送前是否刷新",
                 "· radar_top_n — 雷达显示维度数（0=用配置）",
             ]
@@ -4003,6 +4014,7 @@ class AffinityPlugin(MaiBotPlugin):
         ref: PersonRef,
         record: AffinityRecord,
         avatar_html: str,
+        note: str,
         *,
         radar_dims: Optional[list[tuple[str, float]]] = None,
     ) -> str:
@@ -4018,7 +4030,6 @@ class AffinityPlugin(MaiBotPlugin):
         alias = ref.person_name or ""
         cardname_text = ref.group_cardname
         person_label = ref.person_name or ref.user_nickname or ref.display_name
-        description = await self._description_for_card(ref, record)
         card_title_raw = _estr(self.config.card.card_title, DEFAULT_CARD_TITLE)
         card_title = _render_card_text_template(
             card_title_raw, bot_name=bot_name, person_name=person_label
@@ -4045,7 +4056,7 @@ class AffinityPlugin(MaiBotPlugin):
             gauge_bar=gauge_bar,
             radar_svg=radar_svg,
             legend_html=legend_html,
-            description=_html_escape(description),
+            description=_html_escape(note),
         )
 
     def _load_card_template(self) -> str:

@@ -1529,6 +1529,106 @@ def test_compacting_a_note_never_loses_text() -> None:
     print("ok: compacting a note never loses text")
 
 
+def test_only_finite_numbers_enter_a_record() -> None:
+    """inf / nan 一旦进了档案，这个人的卡片就再也画不出来；工具、模型、旧档案三处都不认。"""
+    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "在")])
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001")
+        await inst.set_score(value="99.5", target="10001")
+        for bad in ("inf", "-inf", "nan", "1e999", 10**400, "很多", None):
+            for answer in (
+                await inst.adjust_score(delta=bad, target="10001"),
+                await inst.set_score(value=bad, target="10001"),
+            ):
+                assert "数字" in answer["content"], answer
+            assert (await inst._store.get("pid-10001")).total == 99.5, bad
+
+        host.reply = '{"total": 1e999, "scores": {"joy": NaN, "trust": "inf", "peace": 3}}'
+        record = await inst._refresh_record(ref, "s1")
+        assert (record.total, record.scores["joy"], record.scores["trust"], record.scores["peace"]) == (99.5, 5, 5, 3)
+        host.reply = '{"deltas": {"total": Infinity, "trust": "nan", "joy": 1}}'
+        await inst._nudge_record(ref, "s1")
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores["joy"], record.scores["trust"]) == (99.5, 6, 5)
+
+        # 旧版本留下的坏档案按默认值读
+        await inst._store.upsert(
+            affinity.AffinityRecord(
+                person_id="pid-10001", total=float("inf"), scores={"joy": float("nan"), "peace": 3.0}
+            )
+        )
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores) == (5, {"peace": 3})
+        assert "| 欢乐 | 5 |" in (await inst.get_impression_detail(target="10001"))["content"]
+
+    asyncio.run(run())
+    print("ok: only finite numbers enter a record")
+
+
+def test_only_the_card_text_leaves_with_a_card() -> None:
+    """文字版卡片和写进麦麦上下文的，都是卡面上那段精简过的印象，不是整本笔记。"""
+    note = "第一段。" * 100 + "只该留在库里的一句"
+
+    async def send(png: bytes) -> _FakeHost:
+        host = _FakeHost(people=[_person("10001", "小明")], reply="卡面上的印象")
+        host.png = png
+        inst = _plugin_on(host)
+        await inst.rewrite_impression(note, target="10001")
+        await inst.send_impression_card(target="10001", stream_id="s1")
+        assert note in (await inst.get_impression_detail(target="10001"))["content"]
+        return host
+
+    for png in (b"", _card_png()):
+        host = asyncio.run(send(png))
+        texts = [payload for kind, payload in host.sent if kind == "text"] + host.context
+        assert len(host.sent) == 1 and len(texts) == (1 if png else 2)
+        assert all("卡面上的印象" in text and "只该留在库里" not in text for text in texts), texts
+        assert len(host.llm_calls) == 1, "同一张卡只精简一次"
+    print("ok: only the card text leaves with a card")
+
+
+def test_a_card_is_sent_only_when_the_host_took_it() -> None:
+    """宿主没收下时返回 False 而不报错；命令、工具和上下文都要说没发出去。"""
+
+    async def send(accepts: bool, png: bytes, as_emoji: bool) -> tuple[str, tuple[bool, str, int], _FakeHost]:
+        host = _FakeHost(people=[_person("10001", "小明")], accepts=accepts)
+        host.png = png
+        inst = _plugin_on(host)
+        inst.config.image.send_as_emoji = as_emoji
+        answer = await inst.send_impression_card(target="10001", stream_id="s1")
+        result = await inst.cmd_card(platform="qq", user_id="10001", stream_id="s1")
+        return answer["content"], result, host
+
+    for png, as_emoji, kind in ((_card_png(), False, "image"), (_card_png(), True, "emoji"), (b"", False, "text")):
+        answer, result, host = asyncio.run(send(True, png, as_emoji))
+        assert host.sent[0][0] == kind
+        assert "已发送" in answer and result[0] is True
+        assert len(host.context) == 2 and all("你刚刚向用户发送了" in text for text in host.context)
+
+        answer, result, host = asyncio.run(send(False, png, as_emoji))
+        assert "已发送" not in answer and "没" in answer, answer
+        assert result[0] is False and "已发送" not in result[1], result
+        assert len(host.context) == 2 and not any("你刚刚向用户发送了" in text for text in host.context)
+    print("ok: a card counts as sent only when the host took it")
+
+
+def test_tools_say_that_a_group_needs_a_target() -> None:
+    """群聊里宿主不告诉工具是谁在说话，「省略=当前发言者」只在私聊成立。"""
+    inst = _plugin_on(_FakeHost(people=[_person("10001", "小明")]))
+    tools = [c["metadata"] for c in inst.get_components() if "parameters" in c["metadata"]]
+    targets = [p["description"] for tool in tools for p in tool["parameters"] if p["name"] == "target"]
+    assert len(targets) == 8
+    assert all("私聊" in text and "群聊" in text for text in targets), targets
+    assert not any("当前发言者" in str(tool) for tool in tools)
+    group = asyncio.run(inst.adjust_score(delta=1, group_id="g1", user_id=""))
+    assert "群聊" in group["content"], group
+    private = asyncio.run(inst.adjust_score(delta=1, group_id="", user_id="10001"))
+    assert "小明" in private["content"], private
+    print("ok: tools say that a group needs a target")
+
+
 def main() -> None:
     test_plugin_importable()
     test_impression_feedback()
@@ -1583,6 +1683,10 @@ def main() -> None:
     test_a_command_passes_over_the_bot_itself()
     test_changes_made_while_the_model_thinks_are_kept()
     test_compacting_a_note_never_loses_text()
+    test_only_finite_numbers_enter_a_record()
+    test_only_the_card_text_leaves_with_a_card()
+    test_a_card_is_sent_only_when_the_host_took_it()
+    test_tools_say_that_a_group_needs_a_target()
     print("\n全部冒烟测试通过")
 
 
