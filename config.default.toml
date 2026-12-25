@@ -104,7 +104,7 @@ config_version = "0.3.0"
 # compact_model = "planner"
 # 精简简介的采样温度。
 # compact_temperature = 0.4
-# 精简简介的最大 token；0 表示自动按上限估算。
+# 精简简介的最大 token；0 表示自动按上限估算（最多 32768）。
 # compact_max_tokens = 0
 # 精简仍超限时的最大重试次数。
 # max_compact_attempts = 3

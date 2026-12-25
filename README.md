@@ -28,13 +28,16 @@
   | `append_impression` | 追加人物印象笔记（超长后台 LLM 精简） |
   | `rewrite_impression` | 覆盖人物印象笔记 |
   | `get_impression_detail` | 以 Markdown 返回某人的完整档案 |
-  | `nudge_impression` | 用较小近期聊天对已有档案做增量微调（deltas，可选微调简介）。立即返回，LLM 在后台写入；没有档案时不要调用 |
+  | `nudge_impression` | 用较小近期聊天对已有档案做增量微调（deltas，可选微调简介）。立即返回，LLM 在后台写入；没有档案时不要调用。对方最近没在当前聊天说过话则不改动 |
   | `refresh_impression` | 结合长期记忆 + 最近聊天 + 既有数据重算分值与简介 |
   | `send_impression_card` | 向当前聊天主动发送印象卡片图片（同 `/卡片`；可选 `refresh_first`、`radar_top_n`） |
 
-  > 工具的 `target` 传对方 QQ 号、昵称、别名、群名片或 person_id；省略则默认当前发言者。`dimension` 传 `total`（好感度总值）或某个维度 key。
+  > 工具的 `target` 传对方 QQ 号、昵称、别名、群名片或 person_id。群聊里必须写明（宿主不告诉工具是谁在说话），只有私聊可以省略（=对方）。`dimension` 传 `total`（好感度总值）或某个维度 key。
 
-- **定期提醒（`[proactive]`）**：默认每 **300 秒** 扫描聊天流；每个流默认每 **6 小时** 最多提醒一次。只对间隔内**有过新消息**的聊天唤醒规划器（第一次见到某流只记下时间、不触发）。简报写入内部上下文后调用 `maisaka.proactive.trigger`；默认意图要求**少说话**，小幅更新用 `nudge_impression`。设 `[proactive] enabled = false` 可关闭。
+- **重名**：名字对得上不止一个认识的人时，命令和工具都不会替你猜，会请你改用 QQ 号（命令里也可以 @ 对方或引用 ta 的消息）。在群里，若其中恰好一人留有本群的群名片记录，就是 ta。别的群里的名片在本群不算数。
+- **@ 机器人**：`@麦麦 /卡片` 查的是你自己；`@麦麦 /卡片 @张三` 查张三。
+
+- **定期提醒（`[proactive]`）**：默认每 **300 秒** 扫描聊天流；每个流默认每 **6 小时** 最多提醒一次。只对间隔内**有过新消息**的聊天唤醒规划器（第一次见到某流只记下时间、不触发）。简报（附发言者的账号，好让规划器区分重名的人）写入内部上下文后调用 `maisaka.proactive.trigger`；默认意图要求**少说话**，小幅更新用 `nudge_impression`。设 `[proactive] enabled = false` 可关闭。
 
 ## 数值与维度
 
@@ -58,7 +61,8 @@
 - **`persistent_impression`（默认开启）**：
   - 库中可累积长文（在 `impression_note_size_limit` 内）；`append_impression` / `rewrite_impression` 逻辑相同。
   - 生成卡片时若超出 `size_limit`，**临时**用 LLM 精简卡面显示，**不改数据库**。
-  - 超出 `impression_note_size_limit` 时，后台 LLM 精简并**写回数据库**（与 append / rewrite 无关）。
+  - 超出 `impression_note_size_limit` 时，后台 LLM 精简并**写回数据库**（与 append / rewrite 无关）。精简期间笔记又被改过，或模型没能缩短，就保留原文，等下次写入再试。
+  - 刷新或微调期间（模型要想几十秒）工具又改了笔记，保留改过的笔记；分数以刷新结果为准，微调则加在当时的分数上。
 - **关闭 `persistent_impression`**：忽略 `impression_note_size_limit`，沿用旧行为——以 `size_limit` 为唯一上限，超出后在写入时后台精简入库；卡面直接读库。
 
 ## 图片格式
@@ -98,9 +102,15 @@
 新用户（库里没有）或刷新时，麦麦会结合以下来源生成各维度分值与简介：
 
 1. **`PersonInfo.memory_points`**（若仍有数据）
-2. Host 能力 **`knowledge.search`**（底层 A_Memorix，按 `person_id` 与昵称等多路检索长期记忆）
+2. Host 能力 **`knowledge.search`**（底层 A_Memorix）：用 ta 的昵称、别名、群名片和账号检索，**只采用点名说到 ta 的条目**
 3. 全部已知身份指代（QQ 号、昵称、别名、群名片等）
-4. 最近 N 条聊天记录（默认 512 条，`recent_messages_limit` 可配）
+4. 当前聊天最近 24 小时的记录（默认最多 512 条，`recent_messages_limit` 可配）；**ta 在其中说过话才会采用**
+
+宿主返回的记忆只有正文，不写是谁的，所以插件按称呼筛选，并告诉模型这些条目也可能在说别人或同名的人。代价是：
+
+- 没写名字的记忆（例如「喜欢吃辣」）、用 ta 已不再用的名字写的记忆用不上；宿主每条只给前 160 个字，名字在后面的也认不出。
+- 单字昵称不参与检索和筛选（「安」会命中「晚安」），这样的人靠别名、群名片或账号来认。
+- 中文没有词界：昵称恰好是常用词时，仍可能混进无关条目。含有这个名字的别人的称呼（「张小明」之于「小明」）会排除。
 
 `[cold_start]` 下还可调 `memory_search_limit`、`memory_max_items`、`memory_max_chars` 控制写入 prompt 的长期记忆规模。刷新印象时有独立的重评指引（`refresh_guidance`），避免分数惯性膨胀。
 

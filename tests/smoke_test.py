@@ -1629,6 +1629,19 @@ def test_tools_say_that_a_group_needs_a_target() -> None:
     print("ok: tools say that a group needs a target")
 
 
+def test_manifest_matches_the_release() -> None:
+    """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
+    import json
+    import re
+
+    manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
+    changelog = (PLUGIN_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert re.findall(r"^## \[(\d[\d.]*)\]", changelog, re.M)[0] == manifest["version"] == "0.4.0"
+    assert manifest["host_application"]["max_version"] == "1.5.99"
+    assert manifest["sdk"]["max_version"] == "2.24.99"
+    print("ok: manifest matches the release")
+
+
 def main() -> None:
     test_plugin_importable()
     test_impression_feedback()
@@ -1687,6 +1700,7 @@ def main() -> None:
     test_only_the_card_text_leaves_with_a_card()
     test_a_card_is_sent_only_when_the_host_took_it()
     test_tools_say_that_a_group_needs_a_target()
+    test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
 

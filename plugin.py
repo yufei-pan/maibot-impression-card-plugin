@@ -1288,7 +1288,7 @@ class DescriptionSectionConfig(PluginConfigBase):
     compact_max_tokens: int | None = Field(
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_COMPACT_MAX_TOKENS)},
-        description="精简简介的最大 token；0 表示自动按上限估算。",
+        description="精简简介的最大 token；0 表示自动按上限估算（最多 32768）。",
     )
     max_compact_attempts: int | None = Field(
         default=None,
