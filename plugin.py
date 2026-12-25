@@ -28,7 +28,7 @@ import shutil
 import sqlite3
 import tomllib
 from base64 import b64decode, b64encode
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -432,14 +432,15 @@ def _format_person_identities(ref: PersonRef, *, stored_display_name: str = "") 
     return "\n".join(lines)
 
 
-def _person_info_matches_alias(info: Mapping[str, Any], name: str) -> bool:
-    if not name:
-        return False
-    if _names_equal(str(info.get("person_name") or ""), name):
-        return True
-    if _names_equal(str(info.get("user_nickname") or ""), name):
-        return True
-    return any(_names_equal(card, name) for card in _parse_group_cardnames(info.get("group_cardname")))
+def _names_of_person(info: Mapping[str, Any], *, group_id: str = "") -> list[str]:
+    """PersonInfo 一行里的全部称呼：别名、平台昵称、群名片。给了 group_id 时，别的群里的名片不算。"""
+    cards = [
+        card
+        for card_group, card in _parse_group_cardname_entries(info.get("group_cardname"))
+        if not (group_id and card_group and card_group != group_id)
+    ]
+    names = (info.get("person_name"), info.get("user_nickname"), *cards)
+    return [text for text in (str(name or "").strip() for name in names) if text]
 
 
 def _param(name: str, param_type: ToolParamType, description: str, required: bool = False) -> ToolParameterInfo:
@@ -1955,6 +1956,7 @@ class SpeakerStub:
 @dataclass(frozen=True)
 class BriefingPerson:
     display_name: str
+    user_id: str
     has_card: bool
     total: Optional[float] = None
     updated_at: Optional[float] = None
@@ -2024,20 +2026,26 @@ def extract_speakers_newest_first(
 
 
 def format_proactive_briefing(people: Sequence[BriefingPerson], *, total_label: str) -> str:
-    lines = ["【印象卡片 · 定期提醒 · 内部简报】", "以下最近发言者仅供你判断要不要微调印象；不要对用户朗读这份名单。", ""]
+    lines = [
+        "【印象卡片 · 定期提醒 · 内部简报】",
+        "以下最近发言者仅供你判断要不要微调印象；不要对用户朗读这份名单。",
+        "调用工具时 target 请传括号里的账号：名字可能重名。",
+        "",
+    ]
     if not people:
         lines.append("（最近窗口内没有可列出的发言者）")
         return "\n".join(lines)
     for person in people:
+        label = f"{person.display_name}（{person.user_id}）"
         if person.has_card:
             total = _fmt_num(person.total) if person.total is not None else "—"
             when = ""
             if person.updated_at:
                 when = time.strftime("%Y-%m-%d %H:%M", time.localtime(person.updated_at))
                 when = f"，上次更新 {when}"
-            lines.append(f"- {person.display_name}：{total_label} {total}{when}")
+            lines.append(f"- {label}：{total_label} {total}{when}")
         else:
-            lines.append(f"- {person.display_name}：尚无档案")
+            lines.append(f"- {label}：尚无档案")
     return "\n".join(lines)
 
 
@@ -2362,13 +2370,16 @@ class AffinityPlugin(MaiBotPlugin):
                     people.append(
                         BriefingPerson(
                             display_name=record.display_name or speaker.nickname,
+                            user_id=speaker.user_id,
                             has_card=True,
                             total=record.total,
                             updated_at=record.updated_at,
                         )
                     )
                 else:
-                    people.append(BriefingPerson(display_name=speaker.nickname, has_card=False))
+                    people.append(
+                        BriefingPerson(display_name=speaker.nickname, user_id=speaker.user_id, has_card=False)
+                    )
             body = format_proactive_briefing(people, total_label=self._total_label)
             briefing_template = _etmpl(self.config.proactive.briefing_template, "")
             if briefing_template:
@@ -2554,68 +2565,49 @@ class AffinityPlugin(MaiBotPlugin):
             return None
         return await self._enrich_person(person_id, platform, user_id)
 
-    async def _person_from_name(self, name: str, *, group_id: str = "") -> Optional[PersonRef]:
+    async def _person_from_name(self, name: str, *, group_id: str = "") -> tuple[Optional[PersonRef], str]:
+        """按称呼、账号或 person_id 找人，返回 (人物, 错误说明)。
+
+        名字对得上不止一个人时谁也不选，否则分数和笔记会记到另一个人头上。
+        在群里，若其中恰好一人留有本群的名片记录，就是 ta。
+        """
         name = _normalize_person_target(name)
-        if not name:
-            return None
+        people = await self._known_people()
+        # 别名以宿主现在的记录为准，PersonInfo 里的 person_name 可能还是建档时的旧名。
+        alias_id = await self.ctx.person.get_id_by_name(name)
 
-        person_id = await self.ctx.person.get_id_by_name(name)
-        if person_id:
-            ref = await self._enrich_person(str(person_id), "", "")
-            if ref:
-                return ref
+        def fits(equal: Callable[[str, str], bool]) -> list[Mapping[str, Any]]:
+            return [
+                info
+                for info in people
+                if info["person_id"] == alias_id
+                or any(equal(known, name) for known in (*_names_of_person(info, group_id=group_id), info["user_id"]))
+            ]
 
-        for field in ("user_nickname", "person_name"):
-            info = await self.ctx.db.get(
-                model_name="PersonInfo",
-                filters={field: name},
-                single_result=True,
+        # 一字不差的优先；没有时才忽略大小写。
+        matches = fits(str.__eq__) or fits(_names_equal)
+        if len(matches) > 1 and group_id:
+            here = [
+                info
+                for info in matches
+                if any(group == group_id for group, _ in _parse_group_cardname_entries(info.get("group_cardname")))
+            ]
+            if len(here) == 1:
+                matches = here
+        if len(matches) > 1:
+            return None, (
+                f"叫「{name}」的人不止一个，分不清是哪一位，什么都没有做。"
+                "请改用对方的账号（QQ 号）；用命令时也可以 @ 对方，或引用 ta 的消息。"
             )
-            if isinstance(info, Mapping) and info.get("person_id"):
-                ref = await self._enrich_person(str(info["person_id"]), "", "")
-                if ref:
-                    return ref
-
-        card_ref = await self._person_from_group_cardname(name, group_id=group_id)
-        if card_ref:
-            return card_ref
-
-        if self._store is not None:
-            record = await self._store.find_by_display_name(name)
+        if matches:
+            ref = await self._enrich_person(str(matches[0]["person_id"]), "", "")
+        else:
+            record = await self._store.find_by_display_name(name) if self._store is not None else None
             if record is not None:
                 ref = await self._enrich_person(record.person_id, record.platform, record.user_id)
-                if ref:
-                    return ref
-
-        ref = await self._enrich_person(name, "", "")
-        return ref
-
-    async def _person_from_group_cardname(self, name: str, *, group_id: str = "") -> Optional[PersonRef]:
-        candidates = await self.ctx.db.get(
-            model_name="PersonInfo",
-            filters={"is_known": True},
-            limit=500,
-        )
-        if not isinstance(candidates, list):
-            return None
-        matches: list[Mapping[str, Any]] = []
-        group_id = str(group_id or "").strip()
-        for info in candidates:
-            if not isinstance(info, Mapping):
-                continue
-            for entry_group_id, card in _parse_group_cardname_entries(info.get("group_cardname")):
-                if not _names_equal(card, name):
-                    continue
-                if group_id and entry_group_id and entry_group_id != group_id:
-                    continue
-                matches.append(info)
-                break
-        if len(matches) != 1:
-            return None
-        person_id = str(matches[0].get("person_id") or "").strip()
-        if not person_id:
-            return None
-        return await self._enrich_person(person_id, "", "")
+            else:
+                ref = await self._enrich_person(name, "", "")
+        return ref, "" if ref else f"找不到名为「{name}」的人物（可试账号、昵称、别名或本群的群名片）。"
 
     async def _known_people(self) -> list[Mapping[str, Any]]:
         """宿主认识的所有人（PersonInfo 全表）。
@@ -2758,11 +2750,7 @@ class AffinityPlugin(MaiBotPlugin):
             ref = await self._person_from_user(platform, target)
             return (ref, "") if ref else (None, f"找不到 user_id={target} 对应的人物。")
 
-        ref = await self._person_from_name(target, group_id=group_id)
-        if ref:
-            return ref, ""
-        normalized = _normalize_person_target(target)
-        return None, f"找不到名为「{normalized}」的人物（可试 QQ 号、昵称、别名或群名片）。"
+        return await self._person_from_name(target, group_id=group_id)
 
     # ------------------------------------------------------------------ #
     # 数据存取
@@ -3496,10 +3484,9 @@ class AffinityPlugin(MaiBotPlugin):
             ref = await self._person_from_user(platform, at_uid)
             return (ref, "") if ref else (None, "找不到 @ 的那个人。")
         if target_text:
-            if target_text.isdigit():
-                ref = await self._person_from_user(platform, target_text)
-            else:
-                ref = await self._person_from_name(target_text, group_id=group_id)
+            if not target_text.isdigit():
+                return await self._person_from_name(target_text, group_id=group_id)
+            ref = await self._person_from_user(platform, target_text)
             return (ref, "") if ref else (None, f"找不到「{target_text}」。")
 
         if not caller_uid:
@@ -4173,12 +4160,6 @@ def _identifying_names(ref: PersonRef, *, stored_display_name: str = "") -> list
         seen.add(name.casefold())
         names.append(name)
     return names
-
-
-def _names_of_person(info: Mapping[str, Any]) -> list[str]:
-    """PersonInfo 一行里的全部称呼：别名、平台昵称、各群名片。"""
-    names = (info.get("person_name"), info.get("user_nickname"), *_parse_group_cardnames(info.get("group_cardname")))
-    return [text for text in (str(name or "").strip() for name in names) if text]
 
 
 def _name_pattern(name: str) -> str:

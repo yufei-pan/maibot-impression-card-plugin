@@ -392,11 +392,16 @@ def test_helpers() -> None:
     assert "demonte" in identities
     assert "群 111" in identities
     assert "均指同一人" in identities
-    info = {"person_name": "demonte", "user_nickname": "DUser", "group_cardname": '[{"group_cardname": "kes"}]'}
-    assert affinity._person_info_matches_alias(info, "kes")
-    assert affinity._person_info_matches_alias(info, "demonte")
+    info = {
+        "person_name": "demonte",
+        "user_nickname": "DUser",
+        "group_cardname": '[{"group_cardname": "kes"}, {"group_id": "1", "group_cardname": "小麦"}]',
+    }
+    assert affinity._names_of_person(info) == ["demonte", "DUser", "kes", "小麦"]
+    assert affinity._names_of_person(info, group_id="1") == ["demonte", "DUser", "kes", "小麦"]
+    assert affinity._names_of_person(info, group_id="2") == ["demonte", "DUser", "kes"]
     entries = affinity._parse_group_cardname_entries(info["group_cardname"])
-    assert entries == [("", "kes")]
+    assert entries == [("", "kes"), ("1", "小麦")]
     assert affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT == 256
     assert affinity.DEFAULT_IMPRESSION_NOTE_SIZE_LIMIT == 81920
     assert affinity.DEFAULT_RECENT_MESSAGES_LIMIT == 512
@@ -919,11 +924,13 @@ def test_extract_speakers_and_briefing() -> None:
     capped = affinity.extract_speakers_newest_first(messages, bot_user_id="bot", max_people=1)
     assert [s.user_id for s in capped] == ["1"]
     people = [
-        affinity.BriefingPerson(display_name="甲", has_card=True, total=8.5, updated_at=1.0),
-        affinity.BriefingPerson(display_name="乙", has_card=False),
+        affinity.BriefingPerson(display_name="甲", user_id="10001", has_card=True, total=8.5, updated_at=1.0),
+        affinity.BriefingPerson(display_name="乙", user_id="10002", has_card=False),
     ]
     text = affinity.format_proactive_briefing(people, total_label="好感度")
     assert "甲" in text and "8.5" in text and "乙" in text and "尚无档案" in text
+    # 重名的人只能靠账号区分，规划器手里得有它
+    assert "10001" in text and "10002" in text
     print("ok: speakers and briefing")
 
 
@@ -1360,6 +1367,54 @@ def test_recent_chat_needs_the_person_among_senders() -> None:
     print("ok: recent chat only when the person spoke in it")
 
 
+def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
+    """重名时谁也不改、谁的卡也不发，并说明该给什么；在群里，能认出本群恰好一人就是 ta。"""
+    people = [
+        _person("10001", "小明", cards={"g1": "小明"}),
+        _person("10002", "小明", cards={"g2": "明哥"}),
+        _person("10003", "小红"),
+        _person("10004", "阿强", cards={"g2": "小红"}),
+        _person("10005", "Kes"),
+        _person("10006", "kes"),
+        *(_person(str(20000 + n), f"路人{n}") for n in range(600)),
+        _person("10007", "路人1"),
+    ]
+    inst = _plugin_on(_FakeHost(people=people))
+
+    async def changed(target: str, group_id: str = "") -> tuple[str, str]:
+        """给 target 加一分，返回 (分数变了的人的账号, 工具的回答)。"""
+        before = {p["user_id"]: inst._store._get_sync(p["person_id"]) for p in people}
+        answer = await inst.adjust_score(delta=1, target=target, group_id=group_id)
+        users = [p["user_id"] for p in people if inst._store._get_sync(p["person_id"]) != before[p["user_id"]]]
+        assert len(users) <= 1
+        return "".join(users), answer["content"]
+
+    async def run() -> None:
+        for target, group_id in (("小明", ""), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1")):
+            user_id, answer = await changed(target, group_id)
+            assert user_id == "", f"{target} 重名，却改了 {user_id}"
+            assert "账号" in answer and "不止一个" in answer, answer
+        for target, group_id, expected in (
+            ("小明", "g1", "10001"),
+            ("小明", "g2", "10002"),
+            ("小红", "g1", "10003"),  # 别的群里的名片在这个群不算称呼
+            ("明哥", "", "10002"),
+            ("kes", "", "10006"),
+            ("路人599", "g1", "20599"),
+            ("pid-10003", "", "10003"),
+            ("10001", "g2", "10001"),
+        ):
+            assert (await changed(target, group_id))[0] == expected, target
+
+        ref, error = await inst._resolve_query_target({"matched_groups": {"target": "小明"}, "user_id": "10003"})
+        assert ref is None and "账号" in error and "@" in error, error
+        ref, error = await inst._resolve_query_target({"matched_groups": {"target": "查无此人"}, "user_id": "10003"})
+        assert ref is None and "找不到" in error, error
+
+    asyncio.run(run())
+    print("ok: a shared name resolves to nobody, unless exactly one is in this group")
+
+
 def main() -> None:
     test_plugin_importable()
     test_impression_feedback()
@@ -1410,6 +1465,7 @@ def main() -> None:
     test_manifest_declares_proactive_capabilities()
     test_memories_must_name_the_person()
     test_recent_chat_needs_the_person_among_senders()
+    test_a_name_shared_by_two_people_resolves_to_nobody()
     print("\n全部冒烟测试通过")
 
 
