@@ -203,7 +203,7 @@ DEFAULT_COLD_START_PROMPT_TEMPLATE = """你是印象卡片模块，是名为「{
 
 关于这个人你已知的信息：
 {person_identities}
-- 长期记忆（请综合参考，不必逐条照搬）：
+- 长期记忆（按 ta 的称呼和账号搜到的结果：每条都提到了这个称呼，但也可能同时在说别人，或者说的是另一个同名的人；只参考确实在说 ta 的内容，不必逐条照搬）：
 {memory_block}
 - 最近的聊天记录：
   - 请求中quote后面跟的是消息id，指用户对之前的同一id消息进行了引用。
@@ -248,7 +248,6 @@ DEFAULT_MEMORY_MAX_CHARS = 16384
 # 经 knowledge.search 拉长期记忆。仅用 search/aggregate：hybrid/episode/time 在 A_Memorix
 # 并行或部分路径下易报 tuple/SQLite 错，且 impression 场景收益有限。
 MEMORY_SEARCH_MODES = ("search", "aggregate")
-MEMORY_FACET_QUERIES = ("人物印象", "性格特点", "兴趣爱好", "行为习惯", "社交关系", "经历事件")
 
 # 系统通知。
 DEFAULT_NOTIFY_ENABLED = True
@@ -2618,6 +2617,16 @@ class AffinityPlugin(MaiBotPlugin):
             return None
         return await self._enrich_person(person_id, "", "")
 
+    async def _known_people(self) -> list[Mapping[str, Any]]:
+        """宿主认识的所有人（PersonInfo 全表）。
+
+        不设条数上限：漏掉一个人，就会把重名当成唯一。读不到时报错，不当作「没有这个人」。
+        """
+        rows = _unwrap_list_result(await self.ctx.db.get(model_name="PersonInfo"))
+        if rows is None:
+            raise RuntimeError("读取宿主的人物资料失败")
+        return [row for row in rows if isinstance(row, Mapping)]
+
     async def _enrich_person(self, person_id: str, platform: str, user_id: str) -> Optional[PersonRef]:
         info = await self.ctx.db.get(
             model_name="PersonInfo",
@@ -2640,7 +2649,7 @@ class AffinityPlugin(MaiBotPlugin):
         )
         return ref
 
-    async def _load_memory_for_generation(self, ref: PersonRef) -> None:
+    async def _load_memory_for_generation(self, ref: PersonRef, stored_display_name: str) -> None:
         """冷启动 / 刷新前加载长期记忆（含 knowledge.search）；仅发卡不调用。"""
         db_raw: Any = None
         info = await self.ctx.db.get(
@@ -2650,9 +2659,9 @@ class AffinityPlugin(MaiBotPlugin):
         )
         if isinstance(info, Mapping):
             db_raw = info.get("memory_points")
-        ref.memory_points = await self._load_memory_points(ref, db_raw)
+        ref.memory_points = await self._load_memory_points(ref, db_raw, stored_display_name)
 
-    async def _load_memory_points(self, ref: PersonRef, db_raw: Any) -> list[str]:
+    async def _load_memory_points(self, ref: PersonRef, db_raw: Any, stored_display_name: str) -> list[str]:
         """从 PersonInfo 与 A_Memorix（经 knowledge.search）加载长期记忆，供冷启动 / 刷新 LLM 提示词使用。"""
         cold = self.config.cold_start
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
@@ -2664,7 +2673,7 @@ class AffinityPlugin(MaiBotPlugin):
                     legacy_points = _parse_memory_points(value)
             except Exception as exc:
                 self.ctx.logger.debug("person.get_value(memory_points) 失败 person_id=%s: %s", ref.person_id, exc)
-        memorix_points = await self._memory_points_from_memorix_search(ref)
+        memorix_points = await self._memory_points_from_memorix_search(ref, stored_display_name)
         points = _merge_memory_points(legacy_points, memorix_points, max_items=max_items)
         if not points:
             self.ctx.logger.info(
@@ -2692,11 +2701,8 @@ class AffinityPlugin(MaiBotPlugin):
             "mode": mode,
             "respect_filter": False,
         }
-        if mode == "time":
-            # 已禁用 time 模式；保留分支供日后恢复。
-            return []
         try:
-            content = await self.ctx.call_capability("knowledge.search", **kwargs)
+            content = _unwrap_str_result(await self.ctx.call_capability("knowledge.search", **kwargs))
         except Exception as exc:
             self.ctx.logger.debug(
                 "knowledge.search 失败 person_id=%s query=%s mode=%s: %s",
@@ -2708,44 +2714,31 @@ class AffinityPlugin(MaiBotPlugin):
             return []
         return _memory_points_from_knowledge_content(content)
 
-    async def _memory_points_from_memorix_search(self, ref: PersonRef) -> list[str]:
-        """通过 Host 内置 knowledge.search（底层 A_Memorix）检索人物相关长期记忆。
+    async def _memory_points_from_memorix_search(self, ref: PersonRef, stored_display_name: str) -> list[str]:
+        """按 ta 的称呼和账号检索长期记忆（knowledge.search，底层 A_Memorix），只留点名说到 ta 的。
 
+        宿主返回的只有正文，不写是谁的；1.4 的宿主在没有一条属于 ta 时，还会把所有人的都给出来。
         串行调用 search/aggregate，避免 A_Memorix 在并行 + episode/hybrid 路径下刷 SQLite 报错。
         """
         cold = self.config.cold_start
         per_limit = _eint(cold.memory_search_limit, DEFAULT_MEMORY_SEARCH_LIMIT, minimum=1)
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
-        primary_queries = _memory_search_queries(ref, include_facets=False)
-        facet_queries = _memory_search_queries(ref, include_facets=True)[len(primary_queries) :]
+        names = _identifying_names(ref, stored_display_name=stored_display_name)
+        other_names = [
+            name
+            for info in await self._known_people()
+            if info.get("person_id") != ref.person_id
+            for name in _names_of_person(info)
+        ]
         merged: list[str] = []
-        seen: set[str] = set()
-
-        def absorb(batch: list[str]) -> None:
-            for item in batch:
-                key = _memory_dedupe_key(item)
-                if not key or key in seen:
-                    continue
-                seen.add(key)
-                merged.append(item)
-
-        for query in primary_queries:
+        for query in names:
             for mode in MEMORY_SEARCH_MODES:
-                absorb(await self._fetch_knowledge_memory(ref.person_id, query, mode, per_limit))
+                lines = await self._fetch_knowledge_memory(ref.person_id, query, mode, per_limit)
+                named = _lines_naming_person(lines, names, other_names)
+                merged = _merge_memory_points(merged, named, max_items=max_items)
                 if len(merged) >= max_items:
                     return merged
-
-        min_before_facets = max(16, max_items // 2)
-        if len(merged) >= min_before_facets:
-            return merged[:max_items]
-
-        for query in facet_queries:
-            for mode in MEMORY_SEARCH_MODES:
-                absorb(await self._fetch_knowledge_memory(ref.person_id, query, mode, per_limit))
-                if len(merged) >= max_items:
-                    return merged[:max_items]
-
-        return merged[:max_items]
+        return merged
 
     async def _resolve_target(self, target: str, kwargs: dict[str, Any]) -> tuple[Optional[PersonRef], str]:
         """把工具/命令里的 target 解析成 PersonRef。
@@ -3224,6 +3217,7 @@ class AffinityPlugin(MaiBotPlugin):
         description=(
             "用较小的近期聊天上下文，对某人已有印象档案做增量微调（deltas，可选微调简介）。"
             "适合「最近有点变化、但不必全面重算」的场合。没有档案时不要调用（请让用户先 /卡片，或改用 refresh_impression 做冷启动）。"
+            "对方最近没在当前聊天里说过话时，不会有任何变化。"
             "调用后立即返回，LLM 在后台完成；不要等待结果，也不要向用户复述本次微调。"
             "target 规则同 adjust_score。"
         ),
@@ -3607,7 +3601,12 @@ class AffinityPlugin(MaiBotPlugin):
             dimensions_doc = "\n".join(
                 f"- {d.key}（{d.label}）：{d.description or d.label}" for d in self._dimensions
             )
-            recent_chat = await self._light_recent_chat_text(stream_id)
+            recent_chat = await self._recent_chat_text(
+                ref, stream_id, hours=self._light_recent_hours, limit=self._light_recent_messages_limit
+            )
+            if not recent_chat:
+                # 微调只有最近聊天这一个依据；ta 没说话就没有可调的。
+                return NudgeOutcome(record=existing, applied=[], note_changed=False)
             stored_display_name = str(existing.display_name or "").strip()
             prompt = _render(
                 template,
@@ -3624,7 +3623,7 @@ class AffinityPlugin(MaiBotPlugin):
                 current_note=current_note,
                 note_policy=note_policy,
                 person_identities=_format_person_identities(ref, stored_display_name=stored_display_name),
-                recent_chat=recent_chat or "（无）",
+                recent_chat=recent_chat,
                 size_limit=size_limit,
             )
 
@@ -3674,7 +3673,8 @@ class AffinityPlugin(MaiBotPlugin):
     async def _generate_record(
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
     ) -> AffinityRecord:
-        await self._load_memory_for_generation(ref)
+        stored_display_name = str(existing.display_name or "").strip() if existing else ""
+        await self._load_memory_for_generation(ref, stored_display_name)
         cold = self.config.cold_start
         task_name = _estr(cold.model, DEFAULT_COLD_START_MODEL)
         is_refresh = existing is not None
@@ -3690,7 +3690,7 @@ class AffinityPlugin(MaiBotPlugin):
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
 
-        recent_chat = await self._recent_chat_text(stream_id)
+        recent_chat = await self._recent_chat_text(ref, stream_id, hours=24, limit=self._recent_messages_limit)
         dimensions_doc = "\n".join(
             f"- {d.key}（{d.label}）：{d.description or d.label}" for d in self._dimensions
         )
@@ -3698,7 +3698,6 @@ class AffinityPlugin(MaiBotPlugin):
         existing_block = self._existing_block(existing)
         refresh_guidance = self._refresh_guidance_block(is_refresh)
         task_intro = "重新评估并更新" if is_refresh else "建立"
-        stored_display_name = str(existing.display_name or "").strip() if existing else ""
         memory_max_chars = _eint(
             self.config.cold_start.memory_max_chars, DEFAULT_MEMORY_MAX_CHARS, minimum=256
         )
@@ -3791,19 +3790,24 @@ class AffinityPlugin(MaiBotPlugin):
             lines.append(f"- 既有简介：{existing.description}")
         return "\n".join(lines) + "\n"
 
-    async def _recent_chat_text(self, stream_id: str) -> str:
-        if not stream_id or self._recent_messages_limit <= 0:
+    async def _recent_chat_text(self, ref: PersonRef, stream_id: str, *, hours: int, limit: int) -> str:
+        """当前聊天的最近记录。ta 在这段时间里没说过话就返回空串：那是别人的对话，不能算到 ta 头上。"""
+        if not stream_id or limit <= 0:
             return ""
+        now = time.time()
+        window: dict[str, Any] = {"start_time": str(now - hours * 3600), "end_time": str(now), "limit": limit}
         try:
-            # 在 Host 端查询并格式化；勿把 get_recent 返回的 dict 再传给 build_readable。
-            now = time.time()
-            raw = await self.ctx.message.build_readable(
-                messages=None,
-                chat_id=stream_id,
-                start_time=now - 24 * 3600,
-                end_time=now,
-                limit=self._recent_messages_limit,
-            )
+            raw_messages = await self.ctx.message.get_by_time_in_chat(stream_id, **window)
+            messages = _unwrap_list_result(raw_messages)
+            if messages is None:
+                self.ctx.logger.debug("获取最近聊天的发言者失败: 返回非列表 %s", raw_messages)
+                return ""
+            senders = {_message_user(msg)[1] for msg in messages if isinstance(msg, Mapping)}
+            if ref.user_id not in senders:
+                self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)
+                return ""
+            # 在 Host 端查询并格式化；勿把上面返回的 dict 再传给 build_readable。
+            raw = await self.ctx.message.build_readable(messages=None, chat_id=stream_id, **window)
             text = _unwrap_str_result(raw)
             if text is None:
                 self.ctx.logger.debug("获取最近聊天失败: 返回非字符串 %s", raw)
@@ -3811,28 +3815,6 @@ class AffinityPlugin(MaiBotPlugin):
             return text
         except Exception as exc:
             self.ctx.logger.debug("获取最近聊天失败: %s", exc)
-            return ""
-
-    async def _light_recent_chat_text(self, stream_id: str) -> str:
-        if not stream_id or self._light_recent_messages_limit <= 0:
-            return ""
-        try:
-            now = time.time()
-            start = now - self._light_recent_hours * 3600
-            raw = await self.ctx.message.build_readable(
-                messages=None,
-                chat_id=stream_id,
-                start_time=start,
-                end_time=now,
-                limit=self._light_recent_messages_limit,
-            )
-            text = _unwrap_str_result(raw)
-            if text is None:
-                self.ctx.logger.debug("获取微调用最近聊天失败: 返回非字符串 %s", raw)
-                return ""
-            return text
-        except Exception as exc:
-            self.ctx.logger.debug("获取微调用最近聊天失败: %s", exc)
             return ""
 
     # ------------------------------------------------------------------ #
@@ -4170,31 +4152,53 @@ def _parse_memory_points(raw: Any) -> list[str]:
     return []
 
 
-def _memory_search_queries(ref: PersonRef, *, include_facets: bool = True) -> list[str]:
-    """构造用于 knowledge.search 的查询词（昵称、别名、群名片等）。"""
-    queries: list[str] = []
+def _identifying_names(ref: PersonRef, *, stored_display_name: str = "") -> list[str]:
+    """能在一句话里认出这个人的称呼和账号；既用来检索长期记忆，也用来挑出说到 ta 的条目。
+
+    单字称呼不算：「安」会命中「晚安」「安静」，看不出是不是在说 ta。
+    """
+    names: list[str] = []
     seen: set[str] = set()
+    for value in (
+        ref.display_name,
+        ref.person_name,
+        ref.user_nickname,
+        *ref.group_cardnames,
+        stored_display_name,
+        ref.user_id,
+    ):
+        name = value.strip()
+        if len(name) < 2 or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        names.append(name)
+    return names
 
-    def add(value: str) -> None:
-        text = str(value or "").strip()
-        if not text:
-            return
-        key = text.casefold()
-        if key in seen:
-            return
-        seen.add(key)
-        queries.append(text)
 
-    add(ref.display_name)
-    add(ref.person_name)
-    add(ref.user_nickname)
-    for card in ref.group_cardnames:
-        add(card)
-    add(ref.user_id)
-    if include_facets:
-        for facet in MEMORY_FACET_QUERIES:
-            add(facet)
-    return queries
+def _names_of_person(info: Mapping[str, Any]) -> list[str]:
+    """PersonInfo 一行里的全部称呼：别名、平台昵称、各群名片。"""
+    names = (info.get("person_name"), info.get("user_nickname"), *_parse_group_cardnames(info.get("group_cardname")))
+    return [text for text in (str(name or "").strip() for name in names) if text]
+
+
+def _name_pattern(name: str) -> str:
+    """在正文里找一个称呼。西文和数字要整词才算（Al 不是 Also，10001 不是 9100017）；
+    中文没有词界，只能按字找。"""
+    word = "[0-9A-Za-z_]"
+    head = f"(?<!{word})" if re.match(word, name[0]) else ""
+    tail = f"(?!{word})" if re.match(word, name[-1]) else ""
+    return head + re.escape(name) + tail
+
+
+def _lines_naming_person(lines: list[str], names: list[str], other_names: list[str]) -> list[str]:
+    """只留下点到 ta 的条目。
+
+    别人的称呼里若含着 ta 的（「张小明」之于「小明」），那一处算点到别人：长的称呼先匹配。
+    """
+    own = {name.casefold() for name in names}
+    longer = {other.casefold() for other in other_names if any(name in other.casefold() for name in own)}
+    pattern = re.compile("|".join(map(_name_pattern, sorted(own | longer, key=len, reverse=True))))
+    return [line for line in lines if any(hit.group() in own for hit in pattern.finditer(line.casefold()))]
 
 
 def _memory_dedupe_key(text: str) -> str:

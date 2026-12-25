@@ -350,28 +350,17 @@ def test_helpers() -> None:
         "你知道这些知识: 1. 爱开玩笑\n2. 写代码"
     ) == ["爱开玩笑", "写代码"]
     assert affinity._memory_points_from_knowledge_content("你不太了解有关 foo 的知识") == []
-    assert affinity._memory_search_queries(
+    assert affinity._identifying_names(
         affinity.PersonRef(
             person_id="p1",
             platform="qq",
             user_id="99",
             user_nickname="Nick",
             person_name="Alias",
-            group_cardnames=["CardA"],
+            group_cardnames=["CardA", "nick", "安"],
         ),
-        include_facets=True,
-    ) == ["Alias", "Nick", "CardA", "99", "人物印象", "性格特点", "兴趣爱好", "行为习惯", "社交关系", "经历事件"]
-    assert affinity._memory_search_queries(
-        affinity.PersonRef(
-            person_id="p1",
-            platform="qq",
-            user_id="99",
-            user_nickname="Nick",
-            person_name="Alias",
-            group_cardnames=["CardA"],
-        ),
-        include_facets=False,
-    ) == ["Alias", "Nick", "CardA", "99"]
+        stored_display_name="旧名",
+    ) == ["Alias", "Nick", "CardA", "旧名", "99"]
     assert affinity._format_memory_block(["甲", "乙"], max_chars=100) == "  - 甲\n  - 乙"
     assert affinity._format_memory_block([], max_chars=100) == "  （无）"
     assert affinity._merge_memory_points(["甲"], ["乙", "甲"], max_items=10) == ["甲", "乙"]
@@ -1143,6 +1132,234 @@ def test_manifest_declares_proactive_capabilities() -> None:
     print("ok: manifest proactive capabilities")
 
 
+class _FakeHost:
+    """离线宿主：照 v1.4.11 / v1.5.0 经 SDK 归一化后的返回值应答，并记下插件发出去的东西。
+
+    人物、聊天、记忆全是编的。``on_llm`` 在模型「思考」期间被调用，用来模拟同时发生的改动。
+    """
+
+    def __init__(self, *, people=(), memories=(), messages=(), reply="{}", accepts=True):
+        from types import SimpleNamespace
+
+        self.people = [dict(person) for person in people]
+        self.memories = list(memories)
+        self.messages = list(messages)
+        self.reply = reply
+        self.accepts = accepts
+        self.on_llm = None
+        self.png = b""
+        self.prompts: list[str] = []
+        self.llm_calls: list[dict[str, object]] = []
+        self.queries: list[str] = []
+        self.sent: list[tuple[str, str]] = []
+        self.context: list[str] = []
+
+        def quiet(*_a, **_k):
+            return None
+
+        self.ctx = SimpleNamespace(
+            logger=SimpleNamespace(debug=quiet, info=quiet, warning=quiet, error=quiet),
+            person=SimpleNamespace(
+                get_id=self._get_id, get_id_by_name=self._get_id_by_name, get_value=self._get_value
+            ),
+            db=SimpleNamespace(get=self._db_get),
+            message=SimpleNamespace(
+                get_by_time_in_chat=self._get_by_time_in_chat, build_readable=self._build_readable
+            ),
+            config=SimpleNamespace(get=self._config_get),
+            llm=SimpleNamespace(generate=self._generate, get_available_models=self._models),
+            send=SimpleNamespace(
+                text=self._sender("text"), image=self._sender("image"), emoji=self._sender("emoji")
+            ),
+            render=SimpleNamespace(html2png=self._html2png),
+            maisaka=SimpleNamespace(context=SimpleNamespace(append=self._append_context)),
+            call_capability=self._call_capability,
+        )
+
+    async def _get_id(self, platform, user_id):
+        for person in self.people:
+            if (person["platform"], person["user_id"]) == (platform, user_id):
+                return person["person_id"]
+        return f"{platform}_{user_id}"
+
+    async def _get_id_by_name(self, name):
+        found = [person["person_id"] for person in self.people if person["person_name"] == name]
+        return found[0] if len(found) == 1 else ""
+
+    async def _get_value(self, _person_id, _field_name):
+        return {"success": False, "error": "no such field"}
+
+    async def _db_get(self, model_name, filters=None, limit=None, order_by=None, single_result=False):
+        del order_by
+        assert model_name == "PersonInfo"
+        rows = [p for p in self.people if all(p.get(k) == v for k, v in (filters or {}).items())]
+        if single_result:
+            return dict(rows[0]) if rows else None
+        return [dict(row) for row in (rows[:limit] if limit else rows)]
+
+    async def _get_by_time_in_chat(self, _chat_id, start_time, end_time, limit=0):
+        assert float(start_time) < float(end_time)
+        return [
+            {
+                "timestamp": end_time,
+                "platform": "qq",
+                "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname}},
+            }
+            for user_id, nickname, _text in self.messages[-limit:]
+        ]
+
+    async def _build_readable(self, messages=None, *, chat_id, start_time, end_time, limit):
+        assert messages is None and chat_id and float(start_time) < float(end_time)
+        return "\n".join(f"{nickname}: {text}" for _uid, nickname, text in self.messages[-limit:])
+
+    async def _config_get(self, key, default=""):
+        return "麦麦" if key == "bot.nickname" else default
+
+    async def _models(self):
+        return ["planner", "utils", "replyer"]
+
+    async def _generate(self, **kwargs):
+        self.llm_calls.append(kwargs)
+        self.prompts.append(str(kwargs["prompt"]))
+        if self.on_llm is not None:
+            await self.on_llm()
+        if self.reply is None:
+            return {"success": False, "error": "down"}
+        return {"success": True, "response": self.reply}
+
+    def _sender(self, kind):
+        async def send(payload, _stream_id):
+            self.sent.append((kind, payload))
+            return self.accepts
+
+        return send
+
+    async def _html2png(self, _html, **_kwargs):
+        from base64 import b64encode
+
+        return {"image_base64": b64encode(self.png).decode("ascii")} if self.png else None
+
+    async def _append_context(self, *, segments, **_kwargs):
+        self.context.append(segments[0]["content"])
+
+    async def _call_capability(self, capability, **kwargs):
+        """v1.4.11 不认人：不论问谁，凡是命中的都给，每条截到 160 字、不写是谁的。"""
+        assert capability == "knowledge.search"
+        self.queries.append(kwargs["query"])
+        lines = [
+            f"{index}. {text if len(text) <= 160 else text[:160] + '...'}"
+            for index, text in enumerate(self.memories[: kwargs["limit"]], start=1)
+        ]
+        return "你知道这些知识: " + "\n".join(lines) if lines else f"你不太了解有关{kwargs['query']}的知识"
+
+
+def _person(user_id: str, nickname: str, *, name: str = "", cards: dict[str, str] | None = None) -> dict[str, object]:
+    """一行 PersonInfo；群名片按宿主的格式存成 JSON。"""
+    import json
+
+    return {
+        "person_id": f"pid-{user_id}",
+        "platform": "qq",
+        "user_id": user_id,
+        "user_nickname": nickname,
+        "person_name": name or nickname,
+        "is_known": True,
+        "group_cardname": json.dumps(
+            [{"group_id": group, "group_cardname": card} for group, card in (cards or {}).items()],
+            ensure_ascii=False,
+        ),
+    }
+
+
+def _plugin_on(host: _FakeHost):
+    """装在假宿主上的插件：默认配置、临时数据库、不联网拉头像。"""
+    import tempfile
+
+    inst = affinity.AffinityPlugin()
+    cfg = affinity.AffinityPluginConfig().model_dump(mode="python")
+    cfg["image"]["fetch_avatar"] = False
+    inst.set_plugin_config(cfg)
+    inst._refresh_config()
+    inst._store = affinity.AffinityStore(Path(tempfile.mkdtemp(prefix="ic-host-")) / "a.db")
+    inst._set_context(host.ctx)
+    return inst
+
+
+def test_memories_must_name_the_person() -> None:
+    """长期记忆检索不认人，返回的是所有人的；写进提示词的只能是点名说到 ta 的。"""
+    people = [
+        _person("10001", "小明", name="阿明"),
+        _person("10002", "张小明"),
+        _person("10003", "小红"),
+        _person("10004", "Al"),
+        _person("10005", "安"),
+    ]
+    memories = [
+        "小明养了一只橘猫",
+        "阿明周末去爬山",
+        "10001 常在半夜分享歌单",
+        "小红对花生过敏",
+        "张小明在学小提琴",
+        "订单 9100017 已经发货",
+        "al 喜欢钓鱼",
+        "Also 是一个英文单词",
+        "大家互道晚安",
+    ]
+
+    def prompt_for(user_id: str) -> tuple[str, list[str]]:
+        host = _FakeHost(people=people, memories=memories)
+        inst = _plugin_on(host)
+
+        async def run() -> None:
+            ref = await inst._person_from_user("qq", user_id)
+            await inst._load_or_create(ref, "s1")
+
+        asyncio.run(run())
+        return host.prompts[0], host.queries
+
+    prompt, queries = prompt_for("10001")
+    for line in memories[:3]:
+        assert line in prompt, line
+    for line in memories[3:]:
+        assert line not in prompt, line
+    assert set(queries) == {"小明", "阿明", "10001"}, queries
+    assert "同名" in prompt, "提示词要说明这些只是点到名字的检索结果"
+
+    prompt, _ = prompt_for("10004")
+    assert "al 喜欢钓鱼" in prompt and "Also" not in prompt
+
+    # 单字名分不出「安」和「晚安」，只认账号；一条都没有就写（无）
+    prompt, queries = prompt_for("10005")
+    assert not any(line in prompt for line in memories)
+    assert "（无）" in prompt.split("长期记忆", 1)[1].split("最近的聊天记录", 1)[0]
+    assert set(queries) == {"10005"}
+    print("ok: memories in the prompt name the person")
+
+
+def test_recent_chat_needs_the_person_among_senders() -> None:
+    """命令所在聊天里 ta 没说过话时，那段聊天说的是别人，不能拿来给 ta 建档或微调。"""
+    people = [_person("10001", "小明"), _person("10003", "小红")]
+    others = [("10003", "小红", "我昨天买了一架钢琴"), ("10009", "路人", "厉害")]
+    reply = '{"total": 6, "deltas": {"total": 1}}'
+
+    async def run(messages) -> tuple[_FakeHost, float]:
+        host = _FakeHost(people=people, messages=messages, reply=reply)
+        inst = _plugin_on(host)
+        ref = await inst._person_from_user("qq", "10001")
+        await inst._load_or_create(ref, "s1")
+        await inst._nudge_record(ref, "s1")
+        return host, (await inst._store.get("pid-10001")).total
+
+    host, total = asyncio.run(run(others))
+    assert not any("钢琴" in prompt for prompt in host.prompts), "别人的聊天进了 ta 的提示词"
+    assert len(host.prompts) == 1 and total == 6, "ta 没说话时没有可微调的依据"
+
+    host, total = asyncio.run(run([*others, ("10001", "小明", "我也想学")]))
+    assert len(host.prompts) == 2 and all("钢琴" in prompt and "我也想学" in prompt for prompt in host.prompts)
+    assert total == 7
+    print("ok: recent chat only when the person spoke in it")
+
+
 def main() -> None:
     test_plugin_importable()
     test_impression_feedback()
@@ -1191,6 +1408,8 @@ def main() -> None:
     test_proactive_intent_mentions_silence_and_nudge()
     test_unwrap_rpc_results()
     test_manifest_declares_proactive_capabilities()
+    test_memories_must_name_the_person()
+    test_recent_chat_needs_the_person_among_senders()
     print("\n全部冒烟测试通过")
 
 
