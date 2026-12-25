@@ -416,6 +416,7 @@ def _collect_person_identity_items(
 
     add_name("平台昵称", ref.user_nickname)
     add_name("麦麦起的别名", ref.person_name)
+    add_name("建档时的别名", ref.registered_name)
     for group_id, card in ref.group_cardname_entries:
         label = f"群名片（群 {group_id}）" if group_id else "群名片"
         add_name(label, card)
@@ -1942,6 +1943,7 @@ class PersonRef:
     user_id: str
     user_nickname: str = ""
     person_name: str = ""
+    registered_name: str = ""  # PersonInfo 里建档时的别名；改名前写下的记忆用的是它
     group_cardnames: list[str] = field(default_factory=list)
     group_cardname_entries: list[tuple[str, str]] = field(default_factory=list)
     memory_points: list[str] = field(default_factory=list)
@@ -2647,16 +2649,30 @@ class AffinityPlugin(MaiBotPlugin):
                 return None
             ref = PersonRef(person_id=person_id, platform=platform, user_id=user_id)
             return ref
+        registered_name = str(info.get("person_name") or "")
         ref = PersonRef(
             person_id=person_id,
             platform=str(info.get("platform") or platform or "qq"),
             user_id=str(info.get("user_id") or user_id or ""),
             user_nickname=str(info.get("user_nickname") or ""),
-            person_name=str(info.get("person_name") or ""),
+            person_name=await self._current_alias(person_id) or registered_name,
+            registered_name=registered_name,
             group_cardnames=_parse_group_cardnames(info.get("group_cardname")),
             group_cardname_entries=_parse_group_cardname_entries(info.get("group_cardname")),
         )
         return ref
+
+    async def _current_alias(self, person_id: str) -> str:
+        """麦麦现在给 ta 起的别名，读不到时返回空串。
+
+        PersonInfo 表里的 person_name 停在建档时，改名后不跟着变。
+        """
+        try:
+            value = await self.ctx.person.get_value(person_id, "person_name")
+        except Exception as exc:
+            self.ctx.logger.debug("person.get_value(person_name) 失败 person_id=%s: %s", person_id, exc)
+            return ""
+        return value.strip() if isinstance(value, str) else ""
 
     async def _load_memory_for_generation(self, ref: PersonRef, stored_display_name: str) -> None:
         """冷启动 / 刷新前加载长期记忆（含 knowledge.search）；仅发卡不调用。"""
@@ -4209,6 +4225,7 @@ def _identifying_names(ref: PersonRef, *, stored_display_name: str = "") -> list
     for value in (
         ref.display_name,
         ref.person_name,
+        ref.registered_name,
         ref.user_nickname,
         *ref.group_cardnames,
         stored_display_name,

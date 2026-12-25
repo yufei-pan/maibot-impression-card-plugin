@@ -1153,6 +1153,8 @@ class _FakeHost:
         self.messages = list(messages)
         self.reply = reply
         self.accepts = accepts
+        # 建档后在 WebUI 改过的别名：宿主只记在 get_value / get_id_by_name 查的那张表里
+        self.aliases: dict[str, str] = {}
         self.on_llm = None
         self.png = b""
         self.prompts: list[str] = []
@@ -1190,10 +1192,17 @@ class _FakeHost:
         return f"{platform}_{user_id}"
 
     async def _get_id_by_name(self, name):
-        found = [person["person_id"] for person in self.people if person["person_name"] == name]
+        found = [
+            person["person_id"]
+            for person in self.people
+            if self.aliases.get(person["person_id"], person["person_name"]) == name
+        ]
         return found[0] if len(found) == 1 else ""
 
-    async def _get_value(self, _person_id, _field_name):
+    async def _get_value(self, person_id, field_name):
+        for person in self.people:
+            if person["person_id"] == person_id and field_name == "person_name":
+                return self.aliases.get(person_id, person["person_name"])
         return {"success": False, "error": "no such field"}
 
     async def _db_get(self, model_name, filters=None, limit=None, order_by=None, single_result=False):
@@ -1689,6 +1698,34 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
     print("ok: a refresh without an answer changes nothing")
 
 
+def test_the_alias_in_use_is_the_current_one() -> None:
+    """别名改过以后：回答、检索、筛选用现在的别名；改名前写下的记忆照样认得。"""
+    host = _FakeHost(
+        people=[_person("10001", "小明", name="阿明")],
+        memories=["明哥周末去爬山", "阿明养了一只橘猫", "小红对花生过敏"],
+    )
+    host.aliases["pid-10001"] = "明哥"
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        assert "明哥" in (await inst.adjust_score(delta=1, target="明哥"))["content"]
+        ref = await inst._person_from_user("qq", "10001")
+        assert (ref.display_name, ref.registered_name) == ("明哥", "阿明")
+        await inst._refresh_record(ref, "s1")
+        assert "明哥周末去爬山" in host.prompts[-1] and "阿明养了一只橘猫" in host.prompts[-1]
+        assert "小红对花生过敏" not in host.prompts[-1] and "明哥" in host.queries
+
+        # 现在的别名读不到时用建档时的
+        async def broken(_person_id, _field_name):
+            raise RuntimeError("down")
+
+        host.ctx.person.get_value = broken
+        assert (await inst._person_from_user("qq", "10001")).display_name == "阿明"
+
+    asyncio.run(run())
+    print("ok: the alias in use is the current one")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1762,6 +1799,7 @@ def main() -> None:
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
+    test_the_alias_in_use_is_the_current_one()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
