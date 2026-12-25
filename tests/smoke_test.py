@@ -358,8 +358,8 @@ def test_helpers() -> None:
             user_nickname="Nick",
             person_name="Alias",
             group_cardnames=["CardA", "nick", "安"],
+            stored_name="旧名",
         ),
-        stored_display_name="旧名",
     ) == ["Alias", "Nick", "CardA", "旧名", "99"]
     assert affinity._format_memory_block(["甲", "乙"], max_chars=100) == "  - 甲\n  - 乙"
     assert affinity._format_memory_block([], max_chars=100) == "  （无）"
@@ -383,24 +383,22 @@ def test_helpers() -> None:
         user_id="123456789",
         user_nickname="DUser",
         person_name="demonte",
-        group_cardname_entries=[("111", "小麦"), ("222", "大麦")],
+        group_cardname_entries=[("111", "小麦"), ("222", "大麦"), ("", "kes")],
         group_cardnames=["小麦", "大麦"],
+        stored_name="小麦",
     )
-    identities = affinity._format_person_identities(ref, stored_display_name="小麦")
+    identities = affinity._format_person_identities(ref)
     assert "123456789" in identities
     assert "DUser" in identities
     assert "demonte" in identities
     assert "群 111" in identities
     assert "均指同一人" in identities
-    info = {
-        "person_name": "demonte",
-        "user_nickname": "DUser",
-        "group_cardname": '[{"group_cardname": "kes"}, {"group_id": "1", "group_cardname": "小麦"}]',
-    }
-    assert affinity._names_of_person(info) == ["demonte", "DUser", "kes", "小麦"]
-    assert affinity._names_of_person(info, group_id="1") == ["demonte", "DUser", "kes", "小麦"]
-    assert affinity._names_of_person(info, group_id="2") == ["demonte", "DUser", "kes"]
-    entries = affinity._parse_group_cardname_entries(info["group_cardname"])
+    assert ref.current_names() == ["demonte", "DUser", "小麦", "大麦", "kes"]
+    assert ref.current_names("111") == ["demonte", "DUser", "小麦", "kes"]
+    assert ref.current_names("333") == ["demonte", "DUser", "kes"]
+    entries = affinity._parse_group_cardname_entries(
+        '[{"group_cardname": "kes"}, {"group_id": "1", "group_cardname": "小麦"}]'
+    )
     assert entries == [("", "kes"), ("1", "小麦")]
     assert affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT == 256
     assert affinity.DEFAULT_IMPRESSION_NOTE_SIZE_LIMIT == 81920
@@ -1148,7 +1146,7 @@ class _FakeHost:
         self.messages = list(messages)
         self.reply = reply
         self.accepts = accepts
-        # 建档后在 WebUI 改过的别名：宿主只记在 get_value / get_id_by_name 查的那张表里
+        # 建档后在 WebUI 改过的别名：宿主只记在 Individual 表里，PersonInfo 的停在建档时
         self.aliases: dict[str, str] = {}
         self.on_llm = None
         self.png = b""
@@ -1163,9 +1161,7 @@ class _FakeHost:
 
         self.ctx = SimpleNamespace(
             logger=SimpleNamespace(debug=quiet, info=quiet, warning=quiet, error=quiet),
-            person=SimpleNamespace(
-                get_id=self._get_id, get_id_by_name=self._get_id_by_name, get_value=self._get_value
-            ),
+            person=SimpleNamespace(get_id=self._get_id, get_value=self._get_value),
             db=SimpleNamespace(get=self._db_get),
             message=SimpleNamespace(
                 get_by_time_in_chat=self._get_by_time_in_chat, build_readable=self._build_readable
@@ -1186,22 +1182,17 @@ class _FakeHost:
                 return person["person_id"]
         return f"{platform}_{user_id}"
 
-    async def _get_id_by_name(self, name):
-        found = [
-            person["person_id"]
-            for person in self.people
-            if self.aliases.get(person["person_id"], person["person_name"]) == name
-        ]
-        return found[0] if len(found) == 1 else ""
-
-    async def _get_value(self, person_id, field_name):
-        for person in self.people:
-            if person["person_id"] == person_id and field_name == "person_name":
-                return self.aliases.get(person_id, person["person_name"])
+    async def _get_value(self, _person_id, field_name):
+        assert field_name == "memory_points"
         return {"success": False, "error": "no such field"}
 
     async def _db_get(self, model_name, filters=None, limit=None, order_by=None, single_result=False):
         del order_by
+        if model_name == "Individual":
+            return [
+                {"individual_id": p["individual_id"], "display_name": self.aliases.get(p["person_id"], p["person_name"])}
+                for p in self.people
+            ]
         assert model_name == "PersonInfo"
         rows = [p for p in self.people if all(p.get(k) == v for k, v in (filters or {}).items())]
         if single_result:
@@ -1271,6 +1262,7 @@ def _person(user_id: str, nickname: str, *, name: str = "", cards: dict[str, str
 
     return {
         "person_id": f"pid-{user_id}",
+        "individual_id": f"ind-{user_id}",
         "platform": "qq",
         "user_id": user_id,
         "user_nickname": nickname,
@@ -1667,6 +1659,12 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
 
     async def run() -> None:
         ref = await inst._person_from_user("qq", "10001")
+        for text in (
+            (await inst.refresh_impression(target="10001", stream_id="s1"))["content"],
+            (await inst.cmd_refresh(**command))[1],
+        ):
+            assert "没有刷新" in text and "已刷新" not in text, text
+        assert await inst._store.get("pid-10001") is None, "还没有卡的人，刷新没成也不留一张空卡"
         first = await inst._load_or_create(ref, "s1")
         assert first.total == 5 and await inst._store.get("pid-10001") is not None
         first.total, first.description, first.updated_at = 7, "旧印象", 1000.0
@@ -1712,11 +1710,23 @@ def test_the_alias_in_use_is_the_current_one() -> None:
         assert "明哥周末去爬山" in host.prompts[-1] and "阿明养了一只橘猫" in host.prompts[-1]
         assert "小红对花生过敏" not in host.prompts[-1] and "明哥" in host.queries
 
-        # 现在的别名读不到时用建档时的
-        async def broken(_person_id, _field_name):
-            raise RuntimeError("down")
+        # 别名表读不到就报错，不拿建档时的旧名去认人
+        real_get = host.ctx.db.get
 
-        host.ctx.person.get_value = broken
+        async def no_individuals(model_name, **kwargs):
+            if model_name == "Individual":
+                return {"success": False, "error": "down"}
+            return await real_get(model_name, **kwargs)
+
+        host.ctx.db.get = no_individuals
+        try:
+            await inst._person_from_user("qq", "10001")
+            raise AssertionError("读不到别名表却认了人")
+        except RuntimeError:
+            pass
+        # 1.4.0 及以前的宿主没有这张表：PersonInfo 里的就是现在的别名
+        for person in host.people:
+            del person["individual_id"]
         assert (await inst._person_from_user("qq", "10001")).display_name == "阿明"
 
     asyncio.run(run())
@@ -1730,8 +1740,8 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
     command = {"platform": "qq", "user_id": "10001", "stream_id": "s1"}
 
     async def run() -> None:
-        # 旧版本给没人用的账号建过的档，名字就是那串数字
-        ghost = affinity.AffinityRecord(person_id="qq_77777777", platform="qq", user_id="77777777", display_name="77777777")
+        # 旧版本给没人用的账号 2333 建过的档：不挡真叫 2333 的人
+        ghost = affinity.AffinityRecord(person_id="qq_2333", platform="qq", user_id="2333", display_name="2333")
         await inst._store.upsert(ghost)
 
         assert "2333" in (await inst.set_score(value=9, target="2333"))["content"]
@@ -1739,11 +1749,10 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
         assert "小明" in (await inst.set_score(value=8, target="@10001"))["content"], "账号优先于同样写法的昵称"
         assert await inst._store.get("pid-10003") is None
 
-        for digits in ("88888888", "77777777"):
-            answer = await inst.set_score(value=1, target=digits)
-            assert "找不到" in answer["content"], answer
-            assert (await inst.cmd_card(**command, matched_groups={"target": digits}))[0] is False
-            assert "找不到" in host.sent[-1][1]
+        answer = await inst.set_score(value=1, target="88888888")
+        assert "找不到" in answer["content"], answer
+        assert (await inst.cmd_card(**command, matched_groups={"target": "88888888"}))[0] is False
+        assert "找不到" in host.sent[-1][1]
         assert await inst._store.get("qq_88888888") is None and not host.llm_calls
 
         ref, _ = await inst._resolve_query_target({**command, "matched_groups": {"target": "2333"}})
@@ -1751,6 +1760,98 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
 
     asyncio.run(run())
     print("ok: digits are an account only when somebody has it")
+
+
+def test_a_name_of_now_beats_a_remembered_one() -> None:
+    """改名以后：现在的称呼说了算；记着的旧称呼（建档时的别名、档案里存的名字）只在没人叫它时才认得出人。"""
+
+    def resolve(people, aliases, stored, target: str, **kwargs) -> str:
+        """target 指的人的账号；谁也不是时返回回答。stored 是 {账号: 档案里存的名字}。"""
+        host = _FakeHost(people=people)
+        host.aliases.update({f"pid-{user_id}": alias for user_id, alias in aliases.items()})
+        inst = _plugin_on(host)
+
+        async def run() -> str:
+            for user_id, name in stored.items():
+                known = any(p["user_id"] == user_id for p in people)
+                await inst._store.upsert(affinity.AffinityRecord(
+                    person_id=f"pid-{user_id}" if known else f"qq_{user_id}",
+                    platform="qq", user_id=user_id, display_name=name,
+                ))
+            ref, error = await inst._resolve_target(target, kwargs)
+            return ref.user_id if ref else error
+
+        return asyncio.run(run())
+
+    two = [_person("10001", "甲甲"), _person("10002", "乙乙")]
+    three = [*two, _person("10003", "丙丙")]
+    # 两个人都改名叫老王，只有一个有档案；或档案里的旧名现在归了另两个人
+    assert "不止一个" in resolve(two, {"10001": "老王", "10002": "老王"}, {"10001": "老王"}, "老王")
+    assert "不止一个" in resolve(three, {"10001": "老李", "10002": "老王", "10003": "老王"}, {"10001": "老王"}, "老王")
+    # 一个人改成了另一个人的昵称
+    assert "不止一个" in resolve(two, {"10001": "乙乙"}, {}, "乙乙")
+    # 旧名归了一个人就是那个人；没人叫它时仍找得到以前叫它的人
+    assert resolve(two, {"10001": "老李", "10002": "老王"}, {"10001": "老王"}, "老王") == "10002"
+    assert resolve(two, {"10001": "老李"}, {"10001": "老王"}, "老王") == "10001"
+    assert "不止一个" in resolve(two, {}, {"10001": "老王", "10002": "老王"}, "老王")
+    # 一个人合并过的两个账号：两份档案，分不清要改哪一份；在有名片的群里分得清
+    merged = [_person("10001", "甲甲", cards={"g1": "老王"}), {**_person("10002", "乙乙"), "individual_id": "ind-10001"}]
+    same = {"10001": "老王", "10002": "老王"}
+    assert "不止一个" in resolve(merged, same, {}, "老王")
+    assert resolve(merged, same, {}, "老王", group_id="g1") == "10001"
+    assert resolve(merged, same, {}, "乙乙") == "10002"
+    # 宿主不认识、只有档案的人：账号和存的名字都找得到，除非现在有人叫这个名字
+    assert resolve(two, {}, {"10009": "10009"}, "10009") == "10009"
+    assert resolve(two, {}, {"10009": "老周"}, "老周") == "10009"
+    assert resolve(two, {"10002": "老周"}, {"10009": "老周"}, "老周") == "10002"
+    print("ok: a name of now beats a remembered one")
+
+
+def test_somebody_the_host_does_not_know_keeps_a_card() -> None:
+    """只打过 /卡片 的人不在宿主的人物表里：自己查得到，麦麦按账号也改得到，存过的名字不丢。"""
+    host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 6}')
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        await inst.cmd_card(platform="qq", user_id="10009", stream_id="s1")
+        assert (await inst._store.get("qq_10009")).total == 6
+        assert "10009" in (await inst.set_score(value=9, target="10009"))["content"]
+        record = await inst._store.get("qq_10009")
+        assert record.total == 9
+        record.display_name = "老周"
+        await inst._store.upsert(record)
+        assert "老周" in (await inst.set_score(value=8, target="10009"))["content"]
+        record = await inst._store.get("qq_10009")
+        assert (record.total, record.display_name) == (8, "老周")
+
+    asyncio.run(run())
+    print("ok: somebody the host does not know keeps a card")
+
+
+def test_other_people_are_known_by_their_names_of_now() -> None:
+    """「张小明」是别人现在的别名、以前的别名、或只有档案的人时，说张小明的话都不进小明的提示词。"""
+
+    def prompt(aliases: dict[str, str], *others: dict[str, object], stored: str = "") -> str:
+        host = _FakeHost(people=[_person("10001", "小明"), *others], memories=["张小明喜欢香菜", "小明怕黑"])
+        host.aliases.update(aliases)
+        inst = _plugin_on(host)
+
+        async def run() -> None:
+            if stored:
+                await inst._store.upsert(affinity.AffinityRecord(person_id="qq_10009", user_id="10009", display_name=stored))
+            await inst._refresh_record(await inst._person_from_user("qq", "10001"), "s1")
+
+        asyncio.run(run())
+        assert "小明怕黑" in host.prompts[0]
+        return host.prompts[0]
+
+    assert "张小明喜欢香菜" in prompt({})
+    assert "张小明喜欢香菜" not in prompt({"pid-10002": "张小明"}, _person("10002", "阿强"))
+    assert "张小明喜欢香菜" not in prompt({"pid-10002": "强哥"}, _person("10002", "阿强", name="张小明"))
+    assert "张小明喜欢香菜" not in prompt({}, stored="张小明")
+    # 同一个人的另一个账号不是别人
+    assert "张小明喜欢香菜" in prompt({}, {**_person("10002", "张小明"), "individual_id": "ind-10001"})
+    print("ok: other people are known by their names of now")
 
 
 def test_the_prompts_forbid_making_things_up() -> None:
@@ -1793,6 +1894,7 @@ def test_only_names_that_can_point_at_the_person_are_searched() -> None:
             record = inst._new_record(ref)
             record.display_name = "旧名"
             await inst._store.upsert(record)
+            ref = await inst._person_from_user("qq", "10001")
             await inst._refresh_record(ref, "s1")
             await inst._nudge_record(ref, "s1")
 
@@ -1834,11 +1936,12 @@ def test_a_command_answers_when_the_person_table_cannot_be_read() -> None:
         return {"success": False, "error": "down"}
 
     host.ctx.db.get = broken
-    command = {"platform": "qq", "user_id": "10001", "stream_id": "s1", "matched_groups": {"target": "小明"}}
-    for handler in (inst.cmd_card, inst.cmd_refresh):
-        sent = len(host.sent)
-        assert asyncio.run(handler(**command))[0] is False
-        assert len(host.sent) == sent + 1 and "出错" in host.sent[-1][1]
+    command = {"platform": "qq", "user_id": "10001", "stream_id": "s1"}
+    for target in ("小明", ""):
+        for handler in (inst.cmd_card, inst.cmd_refresh):
+            sent = len(host.sent)
+            assert asyncio.run(handler(**command, matched_groups={"target": target}))[0] is False
+            assert len(host.sent) == sent + 1 and "出错" in host.sent[-1][1]
     print("ok: a command answers when the person table cannot be read")
 
 
@@ -1917,6 +2020,9 @@ def main() -> None:
     test_a_refresh_without_an_answer_changes_nothing()
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
+    test_a_name_of_now_beats_a_remembered_one()
+    test_somebody_the_host_does_not_know_keeps_a_card()
+    test_other_people_are_known_by_their_names_of_now()
     test_the_prompts_forbid_making_things_up()
     test_only_names_that_can_point_at_the_person_are_searched()
     test_a_nudge_answer_promises_no_result()

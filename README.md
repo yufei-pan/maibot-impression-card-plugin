@@ -32,10 +32,10 @@
   | `refresh_impression` | 结合长期记忆 + 最近聊天 + 既有数据重算分值与简介 |
   | `send_impression_card` | 向当前聊天主动发送印象卡片图片（同 `/卡片`；可选 `refresh_first`、`radar_top_n`） |
 
-  > 工具的 `target` 传对方 QQ 号、昵称、别名、群名片或 person_id。群聊里必须写明（宿主不告诉工具是谁在说话），只有私聊可以省略（=对方）。纯数字只有在宿主认识这个账号时才当账号，否则按名字找。`dimension` 传 `total`（好感度总值）或某个维度 key。
+  > 工具的 `target` 传对方 QQ 号、昵称、别名、群名片或 person_id。群聊里必须写明（宿主不告诉工具是谁在说话），只有私聊可以省略（=对方）。纯数字先当宿主认识的账号，再按名字找，最后才是只有档案的人的账号。`dimension` 传 `total`（好感度总值）或某个维度 key。
 
-- **重名**：名字对得上不止一个认识的人时，命令和工具都不会替你猜，会请你改用 QQ 号（在群里也可以用 ta 的本群名片，命令里也可以 @ 对方）。在群里，若其中恰好一人的本群名片就是这个名字，那就是 ta。别的群里的名片在本群不算数。
-- **@ 机器人**：`@麦麦 /卡片` 查的是你自己；`@麦麦 /卡片 @张三` 查张三。
+- **重名**：名字对得上不止一个认识的人时，命令和工具都不会替你猜，会请你改用 QQ 号（在群里也可以用 ta 的本群名片，命令里也可以 @ 对方）。在群里，若其中恰好一人的本群名片就是这个名字，那就是 ta。别的群里的名片在本群不算数。改名前的旧称呼（建档时的别名、档案里存的名字）只在没有别人叫它时才认。
+- **@ 机器人**（宿主 1.4 起；更早的宿主只认以 `/` 开头的消息）：`@麦麦 /卡片` 查的是你自己；`@麦麦 /卡片 @张三` 查张三。
 
 - **定期提醒（`[proactive]`）**：默认每 **300 秒** 扫描聊天流；每个流默认每 **6 小时** 最多提醒一次。只对间隔内**有过新消息**的聊天唤醒规划器（第一次见到某流只记下时间、不触发）。简报（附发言者的账号，好让规划器区分重名的人）写入内部上下文后调用 `maisaka.proactive.trigger`；默认意图要求**少说话**，小幅更新用 `nudge_impression`。设 `[proactive] enabled = false` 可关闭。
 
@@ -111,7 +111,7 @@
 - 没写名字的记忆（例如「喜欢吃辣」）用不上；宿主每条只给前 160 个字，名字在后面的也认不出。
 - 宿主记的昵称停在建档时，ta 后来改的新昵称它不知道，按新昵称写的记忆用不上。别名用现在的和建档时的两个，群名片随宿主的记录。
 - 字母、数字或汉字不足两个的称呼（单字、纯符号）不参与检索和筛选（「安」会命中「晚安」），这样的人靠别名、群名片或账号来认。
-- ta 以前用过、现在归了别人的名字（建档时的别名、卡片存过的名字）不再拿来认 ta。
+- ta 以前用过的名字（建档时的别名、卡片存过的名字）若现在是别人的称呼，就不再拿来认 ta；ta 自己现在也还叫这个名字的除外（例如昵称没变）。
 - 中文没有词界：昵称恰好是常用词时，仍可能混进无关条目。含有这个名字的别人的称呼（「张小明」之于「小明」）会排除。
 
 `[cold_start]` 下还可调 `memory_search_limit`、`memory_max_items`、`memory_max_chars` 控制写入 prompt 的长期记忆规模。刷新印象时有独立的重评指引（`refresh_guidance`），避免分数惯性膨胀。
@@ -132,12 +132,12 @@
 
 声明的 `capabilities`（见 `_manifest.json`）全部是 Host SDK 暴露的能力字符串，无一处冗余：
 
-- **`database.get`**：读取 Host 内置 `PersonInfo` 表（身份解析、群名片匹配、`memory_points` 冷启动）。
+- **`database.get`**：读取 Host 内置 `PersonInfo` 表（身份解析、群名片匹配、`memory_points` 冷启动）和 `Individual` 表（现在的别名；1.4.0 及以前的宿主没有）。
   好感度数据另存于插件自带的本地 SQLite（`data/affinity.sqlite3`），二者不同，`database.get` 仅用于读
-  `PersonInfo`，**确为必需**。冒烟测试 `test_manifest_capabilities_cover_usage` 会校验声明与源码用量一致。
+  这两张表，**确为必需**。冒烟测试 `test_manifest_capabilities_cover_usage` 会校验声明与源码用量一致。
 - **`person.get_value`**：仅在冷启动加载长期记忆时读取**唯一一个 key —— `memory_points`**（`PersonInfo`
   里没有该字段时的回退路径），不读取任意 Person 字段。
-- 其余 `person.get_id` / `person.get_id_by_name` / `knowledge.search` / `llm.generate` / `render.html2png`
+- 其余 `person.get_id` / `knowledge.search` / `llm.generate` / `render.html2png`
   / `send.*` / `config.get` / `chat.get_all_streams` / `message.count_new` / `message.get_recent`
   / `message.get_by_time_in_chat` / `maisaka.context.append` / `maisaka.proactive.trigger` 各对应一处明确用途。
 
