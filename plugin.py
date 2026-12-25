@@ -2786,7 +2786,7 @@ class AffinityPlugin(MaiBotPlugin):
         return record.scores.get(key, self._default_score)
 
     async def _load_or_create(self, ref: PersonRef, stream_id: str) -> AffinityRecord:
-        """读取记录；不存在则冷启动生成并落库。"""
+        """读取记录；不存在则冷启动生成并落库。模型没回答时给一份没存的默认档案，下次再问。"""
         assert self._store is not None
         record = await self._store.get(ref.person_id)
         if record is not None:
@@ -2798,13 +2798,8 @@ class AffinityPlugin(MaiBotPlugin):
             if record is not None:
                 return record
             record = await self._regenerate_record(ref, stream_id, existing=None)
-            if record is not None:
-                return record
-            # 模型没回答：第一张卡按默认值建，想的时候工具若已建了档就用那份
-            async with self._store.lock:
-                record = await self._store.get(ref.person_id) or self._new_record(ref)
-                await self._store.upsert(record)
-            return record
+            # 想的时候工具可能已建了档，那就用那份
+            return record or await self._store.get(ref.person_id) or self._new_record(ref)
 
     # ------------------------------------------------------------------ #
     # 工具：加 / 减分
@@ -3167,7 +3162,7 @@ class AffinityPlugin(MaiBotPlugin):
         """把超限的笔记精简后写回。
 
         模型调用不占锁。期间笔记又被改过，就放弃这一版：那次改动自己会再触发精简。
-        模型没能缩短（多半是调用失败）时也不动原文：硬截断丢掉的正是最新写下的内容。
+        模型没能压到上限以内（调用失败，或只短了一点）时也不动原文：硬截断丢掉的正是最新写下的内容。
         """
         assert self._store is not None
         record = await self._store.get(person_id)
@@ -3175,13 +3170,13 @@ class AffinityPlugin(MaiBotPlugin):
             return
         note = record.description
         compacted = await self._compact_description_text(name, note, limit, limit_unit)
-        if compacted == note:
+        if not _text_within_limit(compacted, limit, limit_unit):
             return
         async with self._store.lock:
             record = await self._store.get(person_id)
             if record is None or record.description != note:
                 return
-            record.description = _truncate_text(compacted, limit, limit_unit)
+            record.description = compacted
             record.updated_at = _now()
             await self._store.upsert(record)
 
@@ -3560,25 +3555,29 @@ class AffinityPlugin(MaiBotPlugin):
         """让模型评分并写回档案。
 
         模型要想几十秒，这期间工具可能已经改过这份档案，所以写之前在锁里重读：
-        分数以这次评估为准，它没给出的维度不动；笔记若在此期间被改过，就保留改过的那份。
+        期间改过的分数和笔记保留，其余以这次评估为准；它没给出的不动。
         模型没回答时什么都不写，返回 None。
         """
         assert self._store is not None
         profile = await self._ask_for_profile(ref, stream_id, existing=existing)
         if profile is None:
             return None
-        note_seen = existing.description if existing else ""
+        before = existing or self._new_record(ref)
         async with self._store.lock:
             record = await self._store.get(ref.person_id) or self._new_record(ref)
             self._sync_identity(record, ref)
-            record.total = _coerce_float(profile.get("total"), record.total)
+            if record.total == before.total:
+                record.total = _coerce_float(profile.get("total"), record.total)
             scores = profile.get("scores")
             if not isinstance(scores, Mapping):
                 scores = {}
             for dim in self._dimensions:
-                record.scores[dim.key] = _coerce_float(scores.get(dim.key), self._get_score(record, dim.key))
+                score = self._get_score(record, dim.key)
+                if score == self._get_score(before, dim.key):
+                    score = _coerce_float(scores.get(dim.key), score)
+                record.scores[dim.key] = score
             description = str(profile.get("description") or "").strip()
-            if description and record.description == note_seen:
+            if description and record.description == before.description:
                 record.description = description
             record.updated_at = _now()
             await self._store.upsert(record)
@@ -3857,9 +3856,11 @@ class AffinityPlugin(MaiBotPlugin):
             if messages is None:
                 self.ctx.logger.debug("获取最近聊天的发言者失败: 返回非列表 %s", raw_messages)
                 return ""
-            # 只打命令（如 /卡片）不算说过话：宿主给这种消息标 is_command。
+            # 命令（如 /卡片）和通知（戳一戳、入群、撤回）不算说过话，宿主把它们也存成 ta 的消息。
             senders = {
-                _message_user(msg)[1] for msg in messages if isinstance(msg, Mapping) and not msg.get("is_command")
+                _message_user(msg)[1]
+                for msg in messages
+                if isinstance(msg, Mapping) and not (msg.get("is_command") or msg.get("is_notify"))
             }
             if ref.user_id not in senders:
                 self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)

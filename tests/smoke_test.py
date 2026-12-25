@@ -1189,10 +1189,12 @@ class _FakeHost:
     async def _db_get(self, model_name, filters=None, limit=None, order_by=None, single_result=False):
         del order_by
         if model_name == "Individual":
-            return [
-                {"individual_id": p["individual_id"], "display_name": self.aliases.get(p["person_id"], p["person_name"])}
-                for p in self.people
-            ]
+            # 合并过的几个账号在宿主里只剩一行，别名是合并时留下的那个
+            individuals: dict[str, dict[str, str]] = {}
+            for p in self.people:
+                alias = self.aliases.get(p["person_id"], p["person_name"])
+                individuals.setdefault(p["individual_id"], {"individual_id": p["individual_id"], "display_name": alias})
+            return list(individuals.values())
         assert model_name == "PersonInfo"
         rows = [p for p in self.people if all(p.get(k) == v for k, v in (filters or {}).items())]
         if single_result:
@@ -1207,6 +1209,7 @@ class _FakeHost:
                 "platform": "qq",
                 "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname}},
                 "is_command": text.startswith("/"),
+                "is_notify": text.startswith("[通知]"),
             }
             for user_id, nickname, text in self.messages[-limit:]
         ]
@@ -1358,10 +1361,11 @@ def test_recent_chat_needs_the_person_among_senders() -> None:
     assert not any("钢琴" in prompt for prompt in host.prompts), "别人的聊天进了 ta 的提示词"
     assert len(host.prompts) == 1 and total == 6, "ta 没说话时没有可微调的依据"
 
-    # 只打过一条命令不算说过话
-    host, total = asyncio.run(run([*others, ("10001", "小明", "/卡片")]))
-    assert not any("钢琴" in prompt for prompt in host.prompts), "只打过命令的人拿到了别人的聊天"
-    assert len(host.prompts) == 1 and total == 6
+    # 只打过一条命令、只戳过一下（宿主把通知也存成 ta 的消息）都不算说过话
+    for silent in ("/卡片", "[通知] 小明戳了戳路人"):
+        host, total = asyncio.run(run([*others, ("10001", "小明", silent)]))
+        assert not any("钢琴" in prompt for prompt in host.prompts), f"{silent}：没说过话的人拿到了别人的聊天"
+        assert len(host.prompts) == 1 and total == 6
 
     host, total = asyncio.run(run([*others, ("10001", "小明", "我也想学")]))
     assert len(host.prompts) == 2 and all("钢琴" in prompt and "我也想学" in prompt for prompt in host.prompts)
@@ -1467,7 +1471,7 @@ def test_changes_made_while_the_model_thinks_are_kept() -> None:
 
         # 冷启动：期间工具已先建了档
         host.on_llm = meanwhile
-        host.reply = '{"total": 6, "scores": {"joy": 7}, "description": "初见"}'
+        host.reply = '{"total": 3, "scores": {"joy": 7, "trust": 1}, "description": "初见"}'
         await inst._load_or_create(ref, "s1")
         record = await inst._store.get("pid-10001")
         assert (record.total, record.scores["joy"], record.scores["trust"]) == (6, 7, 9)
@@ -1480,18 +1484,19 @@ def test_changes_made_while_the_model_thinks_are_kept() -> None:
         assert record.total == 7.5, record.total
         assert record.description == "刚加的一句\n刚加的一句"
 
-        # 刷新：分数以这次评估为准，它没给的维度和期间改过的笔记保留
+        # 刷新：期间改过的分数和笔记保留，其余以这次评估为准
         await inst.set_score(value=2, target="10001", dimension="trust")
-        host.reply = '{"total": 4, "scores": {"joy": 3}, "description": "重评"}'
+        host.reply = '{"total": 4, "scores": {"joy": 3, "trust": 1}, "description": "重评"}'
         await inst._refresh_record(ref, "s1")
         record = await inst._store.get("pid-10001")
-        assert (record.total, record.scores["joy"], record.scores["trust"]) == (4, 3, 9)
+        assert (record.total, record.scores["joy"], record.scores["trust"]) == (8.5, 3, 9)
         assert record.description == "刚加的一句\n刚加的一句\n刚加的一句"
 
-        # 期间没人动过，就和以前一样采用模型写的笔记
+        # 期间没人动过，就全部采用模型给的
         host.on_llm = None
         await inst._refresh_record(ref, "s1")
-        assert (await inst._store.get("pid-10001")).description == "重评"
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores["trust"], record.description) == (4, 1, "重评")
         host.reply = '{"deltas": {}, "description": "微调后"}'
         await inst._nudge_record(ref, "s1")
         assert (await inst._store.get("pid-10001")).description == "微调后"
@@ -1519,6 +1524,10 @@ def test_compacting_a_note_never_loses_text() -> None:
         host.on_llm, host.reply = None, None
         await inst._compact_description("pid-10001", "小明", 16, "chars")
         assert (await inst._store.get("pid-10001")).description == f"{note}\n刚加的一句", "调用失败时截掉了最新的内容"
+
+        host.reply = "短了一些，但还是超过上限的笔记"
+        await inst._compact_description("pid-10001", "小明", 10, "chars")
+        assert (await inst._store.get("pid-10001")).description == f"{note}\n刚加的一句", "没压到上限以内，却截掉了最新的内容"
 
         host.reply = "短"
         await inst._compact_description("pid-10001", "小明", 16, "chars")
@@ -1651,7 +1660,7 @@ def test_the_card_note_is_cut_to_size_without_persistence() -> None:
 
 
 def test_a_refresh_without_an_answer_changes_nothing() -> None:
-    """模型没给出可用的结果时，刷新什么都不写（时间也不动），三个入口都照实说；第一张卡仍按默认值建档。"""
+    """模型没给出可用的结果时，刷新什么都不写（时间也不动），三个入口都照实说；第一张卡这次按默认值画，不存，下次再问。"""
     host = _FakeHost(people=[_person("10001", "小明")], reply=None)
     inst = _plugin_on(host)
     inst._refresh_admin_only = False
@@ -1666,7 +1675,7 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
             assert "没有刷新" in text and "已刷新" not in text, text
         assert await inst._store.get("pid-10001") is None, "还没有卡的人，刷新没成也不留一张空卡"
         first = await inst._load_or_create(ref, "s1")
-        assert first.total == 5 and await inst._store.get("pid-10001") is not None
+        assert first.total == 5 and await inst._store.get("pid-10001") is None, "空卡存下来，以后就再也不问模型了"
         first.total, first.description, first.updated_at = 7, "旧印象", 1000.0
         await inst._store.upsert(first)
 

@@ -62,7 +62,7 @@
   - 库中可累积长文（在 `impression_note_size_limit` 内）；`append_impression` / `rewrite_impression` 逻辑相同。
   - 生成卡片时若超出 `size_limit`，**临时**用 LLM 精简卡面显示，**不改数据库**。
   - 超出 `impression_note_size_limit` 时，后台 LLM 精简并**写回数据库**（与 append / rewrite 无关）。精简期间笔记又被改过，或模型没能缩短，就保留原文，等下次写入再试。
-  - 刷新或微调期间（模型要想几十秒）工具又改了笔记，保留改过的笔记；分数以刷新结果为准，微调则加在当时的分数上。
+  - 建档、刷新或微调期间（模型要想几十秒）工具又改了分数或笔记，保留改过的；微调的增量加在当时的分数上。
 - **关闭 `persistent_impression`**：忽略 `impression_note_size_limit`，沿用旧行为——以 `size_limit` 为唯一上限，超出后在写入时后台精简入库；卡面读库，还超长时（精简没成功）临时精简或截断。
 
 ## 图片格式
@@ -104,12 +104,12 @@
 1. **`PersonInfo.memory_points`**（若仍有数据）
 2. Host 能力 **`knowledge.search`**（底层 A_Memorix）：用 ta 的昵称、别名、群名片和账号检索，**只采用点名说到 ta 的条目**
 3. 全部已知身份指代（QQ 号、昵称、别名、群名片等）
-4. 当前聊天最近 24 小时的记录（默认最多 512 条，`recent_messages_limit` 可配）；**ta 在其中说过话才会采用**（只打命令不算）
+4. 当前聊天最近 24 小时的记录（默认最多 512 条，`recent_messages_limit` 可配）；**ta 在其中说过话才会采用**（只打命令、戳一戳或入群这类通知不算）
 
 宿主返回的记忆只有正文，不写是谁的，所以插件按称呼筛选，并告诉模型这些条目也可能在说别人或同名的人。代价是：
 
 - 没写名字的记忆（例如「喜欢吃辣」）用不上；宿主每条只给前 160 个字，名字在后面的也认不出。
-- 宿主记的昵称停在建档时，ta 后来改的新昵称它不知道，按新昵称写的记忆用不上。别名用现在的和建档时的两个，群名片随宿主的记录。
+- 宿主记的昵称停在建档时，ta 后来改的新昵称它不知道，按新昵称写的记忆用不上；别人后来改叫 ta 建档时的昵称，按名字找到的仍可能是 ta（这时请用 QQ 号或 @）。别名用现在的和建档时的两个，群名片随宿主的记录。
 - 字母、数字或汉字不足两个的称呼（单字、纯符号）不参与检索和筛选（「安」会命中「晚安」），这样的人靠别名、群名片或账号来认。
 - ta 以前用过的名字（建档时的别名、卡片存过的名字）若现在是别人的称呼，就不再拿来认 ta；ta 自己现在也还叫这个名字的除外（例如昵称没变）。
 - 中文没有词界：昵称恰好是常用词时，仍可能混进无关条目。含有这个名字的别人的称呼（「张小明」之于「小明」）会排除。
@@ -135,7 +135,7 @@
 - **`database.get`**：读取 Host 内置 `PersonInfo` 表（身份解析、群名片匹配、`memory_points` 冷启动）和 `Individual` 表（现在的别名；1.4.0 及以前的宿主没有）。
   好感度数据另存于插件自带的本地 SQLite（`data/affinity.sqlite3`），二者不同，`database.get` 仅用于读
   这两张表，**确为必需**。冒烟测试 `test_manifest_capabilities_cover_usage` 会校验声明与源码用量一致。
-- **`person.get_value`**：仅在冷启动加载长期记忆时读取**唯一一个 key —— `memory_points`**（`PersonInfo`
+- **`person.get_value`**：仅在冷启动和刷新加载长期记忆时读取**唯一一个 key —— `memory_points`**（`PersonInfo`
   里没有该字段时的回退路径），不读取任意 Person 字段。
 - 其余 `person.get_id` / `knowledge.search` / `llm.generate` / `render.html2png`
   / `send.*` / `config.get` / `chat.get_all_streams` / `message.count_new` / `message.get_recent`
