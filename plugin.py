@@ -2621,7 +2621,9 @@ class AffinityPlugin(MaiBotPlugin):
         if matches:
             ref = await self._enrich_person(str(matches[0]["person_id"]), "", "")
         else:
-            record = await self._store.find_by_display_name(name) if self._store is not None else None
+            # 名字是一串数字的档案多半是旧版本按没人用的账号建的，不能靠它找回来
+            by_card = self._store is not None and not name.isdigit()
+            record = await self._store.find_by_display_name(name) if by_card else None
             if record is not None:
                 ref = await self._enrich_person(record.person_id, record.platform, record.user_id)
             else:
@@ -2779,11 +2781,22 @@ class AffinityPlugin(MaiBotPlugin):
             ref = await self._person_from_user(platform, caller_uid)
             return (ref, "") if ref else (None, "找不到对方的人物信息。")
 
-        if target.isdigit():
-            ref = await self._person_from_user(platform, target)
-            return (ref, "") if ref else (None, f"找不到 user_id={target} 对应的人物。")
+        return await self._person_from_text(platform, target, group_id=group_id)
 
-        return await self._person_from_name(target, group_id=group_id)
+    async def _person_from_text(
+        self, platform: str, text: str, *, group_id: str = ""
+    ) -> tuple[Optional[PersonRef], str]:
+        """文字指称的人。纯数字只有在认识的人里有这个账号时才当账号，否则和别的文字一样按名字找
+        （昵称可以是「2333」；随手打的数字不能建出一个没有人的档案）。
+        """
+        text = _normalize_person_target(text)
+        if text.isdigit():
+            person_id = await self.ctx.person.get_id(platform, text)
+            # 不给 platform / user_id：宿主没有这个人的资料时得到 None
+            ref = await self._enrich_person(person_id, "", "") if person_id else None
+            if ref:
+                return ref, ""
+        return await self._person_from_name(text, group_id=group_id)
 
     # ------------------------------------------------------------------ #
     # 数据存取
@@ -3536,10 +3549,7 @@ class AffinityPlugin(MaiBotPlugin):
             ref = await self._person_from_user(platform, at_uid)
             return (ref, "") if ref else (None, "找不到 @ 的那个人。")
         if target_text:
-            if not target_text.isdigit():
-                return await self._person_from_name(target_text, group_id=group_id)
-            ref = await self._person_from_user(platform, target_text)
-            return (ref, "") if ref else (None, f"找不到「{target_text}」。")
+            return await self._person_from_text(platform, target_text, group_id=group_id)
 
         if not caller_uid:
             return None, "拿不到你的身份信息。"

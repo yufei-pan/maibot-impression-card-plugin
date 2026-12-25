@@ -1726,6 +1726,36 @@ def test_the_alias_in_use_is_the_current_one() -> None:
     print("ok: the alias in use is the current one")
 
 
+def test_digits_are_an_account_only_when_somebody_has_it() -> None:
+    """纯数字：认识的人里有这个账号才当账号，否则按名字找；谁都不是就照实说，不建档不出卡。"""
+    host = _FakeHost(people=[_person("10001", "小明"), _person("10002", "2333"), _person("10003", "10001")])
+    inst = _plugin_on(host)
+    command = {"platform": "qq", "user_id": "10001", "stream_id": "s1"}
+
+    async def run() -> None:
+        # 旧版本给没人用的账号建过的档，名字就是那串数字
+        ghost = affinity.AffinityRecord(person_id="qq_77777777", platform="qq", user_id="77777777", display_name="77777777")
+        await inst._store.upsert(ghost)
+
+        assert "2333" in (await inst.set_score(value=9, target="2333"))["content"]
+        assert (await inst._store.get("pid-10002")).total == 9
+        assert "小明" in (await inst.set_score(value=8, target="@10001"))["content"], "账号优先于同样写法的昵称"
+        assert await inst._store.get("pid-10003") is None
+
+        for digits in ("88888888", "77777777"):
+            answer = await inst.set_score(value=1, target=digits)
+            assert "找不到" in answer["content"], answer
+            assert (await inst.cmd_card(**command, matched_groups={"target": digits}))[0] is False
+            assert "找不到" in host.sent[-1][1]
+        assert await inst._store.get("qq_88888888") is None and not host.llm_calls
+
+        ref, _ = await inst._resolve_query_target({**command, "matched_groups": {"target": "2333"}})
+        assert ref.user_id == "10002"
+
+    asyncio.run(run())
+    print("ok: digits are an account only when somebody has it")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1800,6 +1830,7 @@ def main() -> None:
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
     test_the_alias_in_use_is_the_current_one()
+    test_digits_are_an_account_only_when_somebody_has_it()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
