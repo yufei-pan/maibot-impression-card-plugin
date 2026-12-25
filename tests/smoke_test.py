@@ -1652,6 +1652,43 @@ def test_the_card_note_is_cut_to_size_without_persistence() -> None:
     print("ok: the card note is cut to size without persistence")
 
 
+def test_a_refresh_without_an_answer_changes_nothing() -> None:
+    """模型没给出可用的结果时，刷新什么都不写（时间也不动），三个入口都照实说；第一张卡仍按默认值建档。"""
+    host = _FakeHost(people=[_person("10001", "小明")], reply=None)
+    inst = _plugin_on(host)
+    inst._refresh_admin_only = False
+    command = {"platform": "qq", "user_id": "10001", "stream_id": "s1"}
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001")
+        first = await inst._load_or_create(ref, "s1")
+        assert first.total == 5 and await inst._store.get("pid-10001") is not None
+        first.total, first.description, first.updated_at = 7, "旧印象", 1000.0
+        await inst._store.upsert(first)
+
+        for reply in (None, "我不想答", "{}", '{"total": "很高", "scores": {}, "description": " "}'):
+            host.reply = reply
+            tool = await inst.refresh_impression(target="10001", stream_id="s1")
+            card = await inst.send_impression_card(target="10001", refresh_first=True, stream_id="s1")
+            sent_before = len(host.sent)
+            result = await inst.cmd_refresh(**command)
+            for text in (tool["content"], card["content"], result[1], host.sent[-1][1]):
+                assert "没有刷新" in text and "没有改动" in text and "已刷新" not in text, (reply, text)
+            assert result[0] is False and len(host.sent) == sent_before + 1
+            record = await inst._store.get("pid-10001")
+            assert (record.total, record.description, record.updated_at) == (7, "旧印象", 1000.0), reply
+
+        # 只给了分数或只给了简介，都算回答了
+        for reply, expected in (('{"total": 8}', (8, "旧印象")), ('{"description": "新印象"}', (8, "新印象"))):
+            host.reply = reply
+            assert "已刷新" in (await inst.refresh_impression(target="10001", stream_id="s1"))["content"]
+            record = await inst._store.get("pid-10001")
+            assert (record.total, record.description) == expected and record.updated_at > 1000
+
+    asyncio.run(run())
+    print("ok: a refresh without an answer changes nothing")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1724,6 +1761,7 @@ def main() -> None:
     test_a_card_is_sent_only_when_the_host_took_it()
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
+    test_a_refresh_without_an_answer_changes_nothing()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 

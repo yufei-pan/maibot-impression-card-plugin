@@ -501,6 +501,10 @@ _TARGET_PARAM_DESCRIPTION = "对象：QQ 号(user_id)、昵称、别名或群名
 _CARD_NOT_SENT = "印象卡片没有发出去：宿主没能把它送到聊天里。"
 
 
+def _not_refreshed_text(name: str) -> str:
+    return f"对 {name} 的印象没有刷新：模型没有给出可用的结果，档案没有改动。"
+
+
 def _fmt_delta(value: float) -> str:
     """带符号格式化增量。"""
     sign = "+" if value >= 0 else ""
@@ -3218,6 +3222,8 @@ class AffinityPlugin(MaiBotPlugin):
             return {"content": error or "解析对象失败。"}
         stream_id = _resolve_stream_id(kwargs)
         record = await self._refresh_record(ref, stream_id)
+        if record is None:
+            return {"content": _not_refreshed_text(ref.display_name)}
         return {
             "content": f"已刷新对 {ref.display_name} 的印象。\n\n"
             + self._render_detail_markdown(ref, record, scale_note=True)
@@ -3308,8 +3314,8 @@ class AffinityPlugin(MaiBotPlugin):
         if not stream_id:
             return {"content": "缺少 stream_id，无法在当前聊天发送卡片。"}
         try:
-            if refresh_first:
-                await self._refresh_record(ref, stream_id)
+            if refresh_first and await self._refresh_record(ref, stream_id) is None:
+                return {"content": _not_refreshed_text(ref.display_name) + "卡片也没有发；要发原来的卡片，别带 refresh_first。"}
             card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n=radar_top_n or None
             )
@@ -3480,7 +3486,11 @@ class AffinityPlugin(MaiBotPlugin):
                 await self.ctx.send.text(error or "找不到这个人。", stream_id)
             return False, error or "解析对象失败", 2
         try:
-            await self._refresh_record(ref, stream_id)
+            if await self._refresh_record(ref, stream_id) is None:
+                text = _not_refreshed_text(ref.display_name)
+                if stream_id:
+                    await self.ctx.send.text(text, stream_id)
+                return False, text, 2
             card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n_spec=radar_top_n_spec
             )
@@ -3523,21 +3533,27 @@ class AffinityPlugin(MaiBotPlugin):
     # ------------------------------------------------------------------ #
     # 冷启动 / 刷新：调 LLM 生成参数与简介
     # ------------------------------------------------------------------ #
-    async def _refresh_record(self, ref: PersonRef, stream_id: str) -> AffinityRecord:
+    async def _refresh_record(self, ref: PersonRef, stream_id: str) -> Optional[AffinityRecord]:
+        """重评已有档案（没有就建档）。返回 None：模型没给出可用的结果，档案没有改动。"""
         assert self._store is not None
         existing = await self._store.get(ref.person_id)
         return await self._regenerate_record(ref, stream_id, existing=existing)
 
     async def _regenerate_record(
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
-    ) -> AffinityRecord:
+    ) -> Optional[AffinityRecord]:
         """让模型评分并写回档案。
 
         模型要想几十秒，这期间工具可能已经改过这份档案，所以写之前在锁里重读：
         分数以这次评估为准，它没给出的维度不动；笔记若在此期间被改过，就保留改过的那份。
+        模型没回答时：已有档案什么都不写（返回 None），第一张卡按默认值建。
         """
         assert self._store is not None
         profile = await self._ask_for_profile(ref, stream_id, existing=existing)
+        if profile is None:
+            if existing is not None:
+                return None
+            profile = {}
         note_seen = existing.description if existing else ""
         async with self._store.lock:
             record = await self._store.get(ref.person_id) or self._new_record(ref)
@@ -3708,8 +3724,8 @@ class AffinityPlugin(MaiBotPlugin):
 
     async def _ask_for_profile(
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
-    ) -> dict[str, Any]:
-        """让模型给出 ``total`` / ``scores`` / ``description``；拿不到有效 JSON 时返回空字典（一切不变）。"""
+    ) -> Optional[dict[str, Any]]:
+        """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。"""
         stored_display_name = str(existing.display_name or "").strip() if existing else ""
         await self._load_memory_for_generation(ref, stored_display_name)
         cold = self.config.cold_start
@@ -3777,15 +3793,24 @@ class AffinityPlugin(MaiBotPlugin):
             result = {"success": False}
 
         parsed = _extract_json_object(result.get("response", "")) if result.get("success") else None
-        if parsed is None:
+        if parsed is None or not self._answers_anything(parsed):
             self.ctx.logger.info(
-                "%s未拿到有效 JSON，%s person_id=%s",
+                "%s未拿到可用的结果，%s person_id=%s",
                 "刷新印象" if is_refresh else "冷启动",
-                "保留原有分数" if is_refresh else "使用默认中间值",
+                "档案不改动" if is_refresh else "使用默认中间值",
                 ref.person_id,
             )
-            return {}
+            return None
         return parsed
+
+    def _answers_anything(self, profile: Mapping[str, Any]) -> bool:
+        """总分、某个维度分、简介三样里至少给了一样。"""
+        scores = profile.get("scores")
+        scores = scores if isinstance(scores, Mapping) else {}
+        numbers = (profile.get("total"), *(scores.get(dim.key) for dim in self._dimensions))
+        return bool(str(profile.get("description") or "").strip()) or any(
+            _finite_number(number) is not None for number in numbers
+        )
 
     def _refresh_guidance_block(self, is_refresh: bool) -> str:
         if not is_refresh:
