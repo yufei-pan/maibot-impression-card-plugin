@@ -3823,7 +3823,10 @@ class AffinityPlugin(MaiBotPlugin):
             if messages is None:
                 self.ctx.logger.debug("获取最近聊天的发言者失败: 返回非列表 %s", raw_messages)
                 return ""
-            senders = {_message_user(msg)[1] for msg in messages if isinstance(msg, Mapping)}
+            # 只打命令（如 /卡片）不算说过话：宿主给这种消息标 is_command。
+            senders = {
+                _message_user(msg)[1] for msg in messages if isinstance(msg, Mapping) and not msg.get("is_command")
+            }
             if ref.user_id not in senders:
                 self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)
                 return ""

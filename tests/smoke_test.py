@@ -1211,8 +1211,9 @@ class _FakeHost:
                 "timestamp": end_time,
                 "platform": "qq",
                 "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname}},
+                "is_command": text.startswith("/"),
             }
-            for user_id, nickname, _text in self.messages[-limit:]
+            for user_id, nickname, text in self.messages[-limit:]
         ]
 
     async def _build_readable(self, messages=None, *, chat_id, start_time, end_time, limit):
@@ -1360,6 +1361,11 @@ def test_recent_chat_needs_the_person_among_senders() -> None:
     host, total = asyncio.run(run(others))
     assert not any("钢琴" in prompt for prompt in host.prompts), "别人的聊天进了 ta 的提示词"
     assert len(host.prompts) == 1 and total == 6, "ta 没说话时没有可微调的依据"
+
+    # 只打过一条命令不算说过话
+    host, total = asyncio.run(run([*others, ("10001", "小明", "/卡片")]))
+    assert not any("钢琴" in prompt for prompt in host.prompts), "只打过命令的人拿到了别人的聊天"
+    assert len(host.prompts) == 1 and total == 6
 
     host, total = asyncio.run(run([*others, ("10001", "小明", "我也想学")]))
     assert len(host.prompts) == 2 and all("钢琴" in prompt and "我也想学" in prompt for prompt in host.prompts)
