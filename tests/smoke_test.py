@@ -1446,6 +1446,89 @@ def test_a_command_passes_over_the_bot_itself() -> None:
     print("ok: a command passes over the bot itself")
 
 
+def test_changes_made_while_the_model_thinks_are_kept() -> None:
+    """模型调用期间不占档案锁；写回时以当时的档案为准，工具在此期间记下的改动不能丢。"""
+    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "在")])
+    inst = _plugin_on(host)
+
+    async def meanwhile() -> None:
+        assert not inst._store.lock.locked(), "模型调用期间占着档案锁"
+        await inst.adjust_score(delta=1, target="10001")
+        await inst.set_score(value=9, target="10001", dimension="trust")
+        await inst.append_impression("刚加的一句", target="10001")
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001")
+
+        # 冷启动：期间工具已先建了档
+        host.on_llm = meanwhile
+        host.reply = '{"total": 6, "scores": {"joy": 7}, "description": "初见"}'
+        await inst._load_or_create(ref, "s1")
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores["joy"], record.scores["trust"]) == (6, 7, 9)
+        assert record.description == "刚加的一句"
+
+        # 微调：增量加在当时的分数上；按旧笔记改写的那份不要
+        host.reply = '{"deltas": {"total": 0.5}, "description": "按旧笔记改写"}'
+        await inst._nudge_record(ref, "s1")
+        record = await inst._store.get("pid-10001")
+        assert record.total == 7.5, record.total
+        assert record.description == "刚加的一句\n刚加的一句"
+
+        # 刷新：分数以这次评估为准，它没给的维度和期间改过的笔记保留
+        await inst.set_score(value=2, target="10001", dimension="trust")
+        host.reply = '{"total": 4, "scores": {"joy": 3}, "description": "重评"}'
+        await inst._refresh_record(ref, "s1")
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores["joy"], record.scores["trust"]) == (4, 3, 9)
+        assert record.description == "刚加的一句\n刚加的一句\n刚加的一句"
+
+        # 期间没人动过，就和以前一样采用模型写的笔记
+        host.on_llm = None
+        await inst._refresh_record(ref, "s1")
+        assert (await inst._store.get("pid-10001")).description == "重评"
+        host.reply = '{"deltas": {}, "description": "微调后"}'
+        await inst._nudge_record(ref, "s1")
+        assert (await inst._store.get("pid-10001")).description == "微调后"
+
+    asyncio.run(run())
+    print("ok: changes made while the model thinks are kept")
+
+
+def test_compacting_a_note_never_loses_text() -> None:
+    """精简笔记时不占锁；期间笔记变了，或模型没能缩短，都原样留到下次。"""
+    host = _FakeHost(people=[_person("10001", "小明")], reply="短")
+    inst = _plugin_on(host)
+    note = "很长的笔记" * 10
+
+    async def meanwhile() -> None:
+        assert not inst._store.lock.locked(), "模型调用期间占着档案锁"
+        await inst.append_impression("刚加的一句", target="10001")
+
+    async def run() -> None:
+        await inst.rewrite_impression(note, target="10001")
+        host.on_llm = meanwhile
+        await inst._compact_description("pid-10001", "小明", 16, "chars")
+        assert (await inst._store.get("pid-10001")).description == f"{note}\n刚加的一句"
+
+        host.on_llm, host.reply = None, None
+        await inst._compact_description("pid-10001", "小明", 16, "chars")
+        assert (await inst._store.get("pid-10001")).description == f"{note}\n刚加的一句", "调用失败时截掉了最新的内容"
+
+        host.reply = "短"
+        await inst._compact_description("pid-10001", "小明", 16, "chars")
+        assert (await inst._store.get("pid-10001")).description == "短"
+
+        # 80 KB 的存储上限原来会算出 327680 个 token
+        host.llm_calls.clear()
+        await inst._compact_description_text("小明", note, affinity.DEFAULT_IMPRESSION_NOTE_SIZE_LIMIT, "bytes")
+        await inst._compact_description_text("小明", note, 256, "chars")
+        assert [call["max_tokens"] for call in host.llm_calls] == [32768, 2048]
+
+    asyncio.run(run())
+    print("ok: compacting a note never loses text")
+
+
 def main() -> None:
     test_plugin_importable()
     test_impression_feedback()
@@ -1498,6 +1581,8 @@ def main() -> None:
     test_recent_chat_needs_the_person_among_senders()
     test_a_name_shared_by_two_people_resolves_to_nobody()
     test_a_command_passes_over_the_bot_itself()
+    test_changes_made_while_the_model_thinks_are_kept()
+    test_compacting_a_note_never_loses_text()
     print("\n全部冒烟测试通过")
 
 

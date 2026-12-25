@@ -173,6 +173,9 @@ DEFAULT_COMPACT_TEMPERATURE = 0.4
 DEFAULT_COMPACT_MAX_TOKENS = 0  # 0 = 自动按上限计算
 DEFAULT_MAX_COMPACT_ATTEMPTS = 3
 AUTO_COMPACT_MAX_TOKENS_MULTIPLIER = 8
+# 自动估算的上限。32768 个输出 token（含推理）经验上几乎总是够用，80 KB 的笔记约 2.7 万个汉字也装得下；
+# 不封顶时那份笔记会算出 327680，超过模型的输出上限，请求可能直接被拒绝。
+AUTO_COMPACT_MAX_TOKENS_CEILING = 32768
 
 DEFAULT_COMPACT_PROMPT_TEMPLATE = """你是印象卡片模块，是名为「{nickname}」的人工智能生命体的一部分。
 {nickname}的人格设定：{personality}
@@ -2772,10 +2775,7 @@ class AffinityPlugin(MaiBotPlugin):
             record = await self._store.get(ref.person_id)
             if record is not None:
                 return record
-            record = await self._generate_record(ref, stream_id, existing=None)
-            await self._store.upsert(record)
-            self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
-        return record
+            return await self._regenerate_record(ref, stream_id, existing=None)
 
     # ------------------------------------------------------------------ #
     # 工具：加 / 减分
@@ -3082,13 +3082,14 @@ class AffinityPlugin(MaiBotPlugin):
             self.ctx.logger.warning("简介精简失败 person_id=%s: %s", person_id, exc, exc_info=True)
 
     async def _compact_description_text(self, name: str, text: str, limit: int, limit_unit: str) -> str:
+        """让模型把简介缩到上限以内，返回它给出的最短一版；没能缩短就原样返回，要不要截断由调用方定。"""
         desc_cfg = self.config.description
         task_name = _estr(desc_cfg.compact_model, DEFAULT_COMPACT_MODEL)
         temperature = _efloat(desc_cfg.compact_temperature, DEFAULT_COMPACT_TEMPERATURE)
         max_tokens = _eint(desc_cfg.compact_max_tokens, DEFAULT_COMPACT_MAX_TOKENS, minimum=0)
         if max_tokens <= 0:
             basis = limit if limit_unit == "chars" else max(limit // 2, 256)
-            max_tokens = basis * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER
+            max_tokens = min(basis * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER, AUTO_COMPACT_MAX_TOKENS_CEILING)
         attempts = _eint(desc_cfg.max_compact_attempts, DEFAULT_MAX_COMPACT_ATTEMPTS, minimum=1)
         template = _etmpl(desc_cfg.compact_prompt_template, DEFAULT_COMPACT_PROMPT_TEMPLATE)
 
@@ -3127,16 +3128,27 @@ class AffinityPlugin(MaiBotPlugin):
             current = new_desc
             if _text_within_limit(new_desc, limit, limit_unit):
                 return new_desc
-        return _truncate_text(best, limit, limit_unit)
+        return best
 
     async def _compact_description(self, person_id: str, name: str, limit: int, limit_unit: str) -> None:
+        """把超限的笔记精简后写回。
+
+        模型调用不占锁。期间笔记又被改过，就放弃这一版：那次改动自己会再触发精简。
+        模型没能缩短（多半是调用失败）时也不动原文：硬截断丢掉的正是最新写下的内容。
+        """
         assert self._store is not None
+        record = await self._store.get(person_id)
+        if record is None or _text_within_limit(record.description, limit, limit_unit):
+            return
+        note = record.description
+        compacted = await self._compact_description_text(name, note, limit, limit_unit)
+        if compacted == note:
+            return
         async with self._store.lock:
             record = await self._store.get(person_id)
-            if record is None or _text_within_limit(record.description, limit, limit_unit):
+            if record is None or record.description != note:
                 return
-            best = await self._compact_description_text(name, record.description, limit, limit_unit)
-            record.description = best
+            record.description = _truncate_text(compacted, limit, limit_unit)
             record.updated_at = _now()
             await self._store.upsert(record)
 
@@ -3152,10 +3164,10 @@ class AffinityPlugin(MaiBotPlugin):
         if len(text) <= size_limit:
             return text
         try:
-            return await self._compact_description_text(ref.display_name, text, size_limit, "chars")
+            text = await self._compact_description_text(ref.display_name, text, size_limit, "chars")
         except Exception as exc:
             self.ctx.logger.warning("卡面简介精简失败: %s", exc)
-            return _truncate_text(text, size_limit, "chars")
+        return _truncate_text(text, size_limit, "chars")
 
     # ------------------------------------------------------------------ #
     # 工具：详情 / 刷新
@@ -3502,8 +3514,33 @@ class AffinityPlugin(MaiBotPlugin):
     async def _refresh_record(self, ref: PersonRef, stream_id: str) -> AffinityRecord:
         assert self._store is not None
         existing = await self._store.get(ref.person_id)
-        record = await self._generate_record(ref, stream_id, existing=existing)
-        await self._store.upsert(record)
+        return await self._regenerate_record(ref, stream_id, existing=existing)
+
+    async def _regenerate_record(
+        self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
+    ) -> AffinityRecord:
+        """让模型评分并写回档案。
+
+        模型要想几十秒，这期间工具可能已经改过这份档案，所以写之前在锁里重读：
+        分数以这次评估为准，它没给出的维度不动；笔记若在此期间被改过，就保留改过的那份。
+        """
+        assert self._store is not None
+        profile = await self._ask_for_profile(ref, stream_id, existing=existing)
+        note_seen = existing.description if existing else ""
+        async with self._store.lock:
+            record = await self._store.get(ref.person_id) or self._new_record(ref)
+            self._sync_identity(record, ref)
+            record.total = _coerce_float(profile.get("total"), record.total)
+            scores = profile.get("scores")
+            if not isinstance(scores, Mapping):
+                scores = {}
+            for dim in self._dimensions:
+                record.scores[dim.key] = _coerce_float(scores.get(dim.key), self._get_score(record, dim.key))
+            description = str(profile.get("description") or "").strip()
+            if description and record.description == note_seen:
+                record.description = description
+            record.updated_at = _now()
+            await self._store.upsert(record)
         self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
         return record
 
@@ -3548,10 +3585,6 @@ class AffinityPlugin(MaiBotPlugin):
                     missing=True,
                     error="还没有这个人的印象档案。",
                 )
-            self._sync_identity(existing, ref)
-            for dim in self._dimensions:
-                existing.scores.setdefault(dim.key, self._default_score)
-
             score_lines = [f"{self._total_label}: {_fmt_num(existing.total)}"]
             for dim in self._dimensions:
                 score_lines.append(
@@ -3644,24 +3677,27 @@ class AffinityPlugin(MaiBotPlugin):
             deltas, desc = parse_nudge_payload(
                 parsed, allowed_keys=allowed, max_abs_delta=self._light_max_abs_delta
             )
-            existing, applied, note_changed = apply_nudge_to_record(
-                existing,
-                deltas,
-                desc,
-                ignore_description=ignore,
-                default_score=self._default_score,
-            )
-            if applied or note_changed:
-                await self._store.upsert(existing)
-                if note_changed:
-                    self._maybe_schedule_storage_compact(
-                        ref.person_id, ref.display_name, existing.description
-                    )
-            return NudgeOutcome(record=existing, applied=applied, note_changed=note_changed, error="")
+            async with self._store.lock:
+                # 增量加在现在的分数上；模型想的时候笔记若被改过，就不用它按旧笔记改写的那份。
+                record = await self._store.get(ref.person_id) or existing
+                self._sync_identity(record, ref)
+                record, applied, note_changed = apply_nudge_to_record(
+                    record,
+                    deltas,
+                    desc,
+                    ignore_description=ignore or record.description != existing.description,
+                    default_score=self._default_score,
+                )
+                if applied or note_changed:
+                    await self._store.upsert(record)
+            if note_changed:
+                self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
+            return NudgeOutcome(record=record, applied=applied, note_changed=note_changed, error="")
 
-    async def _generate_record(
+    async def _ask_for_profile(
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
-    ) -> AffinityRecord:
+    ) -> dict[str, Any]:
+        """让模型给出 ``total`` / ``scores`` / ``description``；拿不到有效 JSON 时返回空字典（一切不变）。"""
         stored_display_name = str(existing.display_name or "").strip() if existing else ""
         await self._load_memory_for_generation(ref, stored_display_name)
         cold = self.config.cold_start
@@ -3717,8 +3753,6 @@ class AffinityPlugin(MaiBotPlugin):
             size_limit=size_limit,
         )
 
-        record = existing or self._new_record(ref)
-        self._sync_identity(record, ref)
         try:
             result = await self._llm_generate(
                 prompt,
@@ -3733,30 +3767,13 @@ class AffinityPlugin(MaiBotPlugin):
         parsed = _extract_json_object(result.get("response", "")) if result.get("success") else None
         if parsed is None:
             self.ctx.logger.info(
-                "%s未拿到有效 JSON，使用默认中间值 person_id=%s",
+                "%s未拿到有效 JSON，%s person_id=%s",
                 "刷新印象" if is_refresh else "冷启动",
+                "保留原有分数" if is_refresh else "使用默认中间值",
                 ref.person_id,
             )
-            for dim in self._dimensions:
-                record.scores.setdefault(dim.key, self._default_score)
-            if not record.description:
-                record.description = ""
-            record.updated_at = _now()
-            return record
-
-        record.total = _coerce_float(parsed.get("total"), record.total if existing else self._default_score)
-        scores = parsed.get("scores")
-        if isinstance(scores, Mapping):
-            for dim in self._dimensions:
-                if dim.key in scores:
-                    record.scores[dim.key] = _coerce_float(scores[dim.key], self._default_score)
-                else:
-                    record.scores.setdefault(dim.key, self._default_score)
-        description = str(parsed.get("description") or "").strip()
-        if description:
-            record.description = description
-        record.updated_at = _now()
-        return record
+            return {}
+        return parsed
 
     def _refresh_guidance_block(self, is_refresh: bool) -> str:
         if not is_refresh:
