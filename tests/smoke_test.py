@@ -1809,6 +1809,39 @@ def test_only_names_that_can_point_at_the_person_are_searched() -> None:
     print("ok: only names that can point at the person are searched")
 
 
+def test_a_nudge_answer_promises_no_result() -> None:
+    """微调在后台做，可能什么都不改（ta 最近没说话）；回答不能说一定记下了，要指明记事用哪个工具。"""
+    inst = _plugin_on(_FakeHost(people=[_person("10001", "小明")]))
+
+    async def run() -> str:
+        await inst.adjust_score(delta=1, target="10001")
+        answer = (await inst.nudge_impression(target="10001", stream_id="s1"))["content"]
+        await asyncio.gather(*inst._pending)
+        return answer
+
+    answer = asyncio.run(run())
+    assert "结果会写入档案" not in answer and "什么都不会改" in answer, answer
+    assert "append_impression" in answer and "adjust_score" in answer, answer
+    print("ok: a nudge answer promises no result")
+
+
+def test_a_command_answers_when_the_person_table_cannot_be_read() -> None:
+    host = _FakeHost(people=[_person("10001", "小明")])
+    inst = _plugin_on(host)
+    inst._refresh_admin_only = False
+
+    async def broken(*_args: object, **_kwargs: object) -> object:
+        return {"success": False, "error": "down"}
+
+    host.ctx.db.get = broken
+    command = {"platform": "qq", "user_id": "10001", "stream_id": "s1", "matched_groups": {"target": "小明"}}
+    for handler in (inst.cmd_card, inst.cmd_refresh):
+        sent = len(host.sent)
+        assert asyncio.run(handler(**command))[0] is False
+        assert len(host.sent) == sent + 1 and "出错" in host.sent[-1][1]
+    print("ok: a command answers when the person table cannot be read")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1886,6 +1919,8 @@ def main() -> None:
     test_digits_are_an_account_only_when_somebody_has_it()
     test_the_prompts_forbid_making_things_up()
     test_only_names_that_can_point_at_the_person_are_searched()
+    test_a_nudge_answer_promises_no_result()
+    test_a_command_answers_when_the_person_table_cannot_be_read()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 

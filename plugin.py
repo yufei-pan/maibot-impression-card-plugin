@@ -3315,7 +3315,8 @@ class AffinityPlugin(MaiBotPlugin):
         return {
             "content": (
                 f"已开始在后台微调对 {ref.display_name} 的印象。"
-                "结果会写入档案；本轮回复不必等待，也不必向用户说明这次微调。"
+                "ta 最近没在本聊天里说过话的话什么都不会改；要记下某件事，请用 append_impression 或 adjust_score。"
+                "本轮回复不必等待，也不必向用户说明这次微调。"
             )
         }
 
@@ -3473,12 +3474,12 @@ class AffinityPlugin(MaiBotPlugin):
     async def cmd_card(self, **kwargs: Any) -> tuple[bool, str, int]:
         stream_id = _resolve_stream_id(kwargs)
         query_kwargs, radar_top_n_spec = self._card_kwargs_with_radar_top_n(kwargs)
-        ref, error = await self._resolve_query_target(query_kwargs)
-        if error or ref is None:
-            if stream_id:
-                await self.ctx.send.text(error or "找不到这个人。", stream_id)
-            return False, error or "解析对象失败", 2
         try:
+            ref, error = await self._resolve_query_target(query_kwargs)
+            if error or ref is None:
+                if stream_id:
+                    await self.ctx.send.text(error or "找不到这个人。", stream_id)
+                return False, error or "解析对象失败", 2
             if self._store is not None:
                 existing = await self._store.get(ref.person_id)
                 if should_light_nudge_on_card(
@@ -3526,12 +3527,12 @@ class AffinityPlugin(MaiBotPlugin):
                 await self.ctx.send.text(perm_error, stream_id)
             return False, perm_error, 2
         query_kwargs, radar_top_n_spec = self._card_kwargs_with_radar_top_n(kwargs)
-        ref, error = await self._resolve_query_target(query_kwargs)
-        if error or ref is None:
-            if stream_id:
-                await self.ctx.send.text(error or "找不到这个人。", stream_id)
-            return False, error or "解析对象失败", 2
         try:
+            ref, error = await self._resolve_query_target(query_kwargs)
+            if error or ref is None:
+                if stream_id:
+                    await self.ctx.send.text(error or "找不到这个人。", stream_id)
+                return False, error or "解析对象失败", 2
             if await self._refresh_record(ref, stream_id) is None:
                 text = _not_refreshed_text(ref.display_name)
                 if stream_id:
