@@ -2117,6 +2117,7 @@ def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
     命令消息字典的 ``raw_message`` 是组件列表：``at`` 段为
     ``{"type": "at", "data": {"target_user_id": ...}}``，
     ``reply`` 段含 ``data.target_message_sender_id``。
+    指向机器人自己（``account_id``）的不算：那是在叫它，例如「@麦麦 /卡片」。
     """
     msg = kwargs.get("message")
     if not isinstance(msg, Mapping):
@@ -2124,6 +2125,7 @@ def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
     segments = msg.get("raw_message")
     if not isinstance(segments, list):
         return ""
+    bot_uid = str(msg.get("account_id") or "").strip()
     reply_uid = ""
     for seg in segments:
         if not isinstance(seg, Mapping):
@@ -2133,13 +2135,13 @@ def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
         if not isinstance(data, Mapping):
             continue
         if seg_type == "at":
-            uid = data.get("target_user_id") or data.get("qq") or data.get("user_id")
-            if uid:
-                return str(uid).strip()
+            uid = str(data.get("target_user_id") or data.get("qq") or data.get("user_id") or "").strip()
+            if uid and uid != bot_uid:
+                return uid
         elif seg_type == "reply" and not reply_uid:
-            uid = data.get("target_message_sender_id")
-            if uid:
-                reply_uid = str(uid).strip()
+            uid = str(data.get("target_message_sender_id") or "").strip()
+            if uid != bot_uid:
+                reply_uid = uid
     return reply_uid
 
 
