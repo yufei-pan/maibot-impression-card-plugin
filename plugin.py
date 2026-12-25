@@ -2125,12 +2125,14 @@ def _caller_identity(kwargs: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
-    """从消息里解析「指向的他人」：优先 @，其次引用回复的发送者。
+    """从消息里解析 @ 的他人。
 
-    命令消息字典的 ``raw_message`` 是组件列表：``at`` 段为
-    ``{"type": "at", "data": {"target_user_id": ...}}``，
-    ``reply`` 段含 ``data.target_message_sender_id``。
-    指向机器人自己（``account_id``）的不算：那是在叫它，例如「@麦麦 /卡片」。
+    命令消息字典的 ``raw_message`` 是组件列表：文字段为 ``{"type": "text", "data": "..."}``，
+    ``at`` 段为 ``{"type": "at", "data": {"target_user_id": ...}}``。
+    文字之前对机器人自己（``account_id``）的 @ 不算：那是在叫它，例如「@麦麦 /卡片」；
+    「/卡片 @麦麦」查的才是它。
+
+    引用回复不看：宿主把「[回复了X的消息: …]」拼在正文最前面，引用着发的命令匹配不上，到不了插件。
     """
     msg = kwargs.get("message")
     if not isinstance(msg, Mapping):
@@ -2139,23 +2141,19 @@ def _extract_target_user_id(kwargs: dict[str, Any]) -> str:
     if not isinstance(segments, list):
         return ""
     bot_uid = str(msg.get("account_id") or "").strip()
-    reply_uid = ""
+    seen_text = False
     for seg in segments:
         if not isinstance(seg, Mapping):
             continue
         seg_type = str(seg.get("type") or "").lower()
         data = seg.get("data")
-        if not isinstance(data, Mapping):
-            continue
-        if seg_type == "at":
+        if seg_type == "text":
+            seen_text = seen_text or bool(str(data or "").strip())
+        elif seg_type == "at" and isinstance(data, Mapping):
             uid = str(data.get("target_user_id") or data.get("qq") or data.get("user_id") or "").strip()
-            if uid and uid != bot_uid:
+            if uid and (uid != bot_uid or seen_text):
                 return uid
-        elif seg_type == "reply" and not reply_uid:
-            uid = str(data.get("target_message_sender_id") or "").strip()
-            if uid != bot_uid:
-                reply_uid = uid
-    return reply_uid
+    return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -3536,7 +3534,7 @@ class AffinityPlugin(MaiBotPlugin):
         return True, "已刷新并发送", 2
 
     async def _resolve_query_target(self, kwargs: dict[str, Any]) -> tuple[Optional[PersonRef], str]:
-        """命令查询的对象解析：自己 / @他人 / 引用他人 / 名字（受 allow_query_others 约束）。"""
+        """命令查询的对象解析：自己 / @他人 / 名字（受 allow_query_others 约束）。"""
         platform, caller_uid, group_id = _caller_identity(kwargs)
         matched = kwargs.get("matched_groups") or {}
         target_text = _normalize_person_target(str(matched.get("target") or ""))

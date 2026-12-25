@@ -426,12 +426,7 @@ def test_identity_resolution() -> None:
         {"message": {"raw_message": [{"type": "text", "data": {}}, {"type": "at", "data": {"target_user_id": "999"}}]}}
     )
     assert at_uid == "999"
-    # 无 @ 时回退到引用回复的发送者
-    reply_uid = affinity._extract_target_user_id(
-        {"message": {"raw_message": [{"type": "reply", "data": {"target_message_sender_id": "888"}}]}}
-    )
-    assert reply_uid == "888"
-    print("ok: identity resolution from top-level kwargs / message dict / at / reply")
+    print("ok: identity resolution from top-level kwargs / message dict / at")
 
 
 def test_command_admin_permission() -> None:
@@ -1432,23 +1427,24 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
 
 
 def test_a_command_passes_over_the_bot_itself() -> None:
-    """「@麦麦 /卡片」里的 @ 是在叫机器人，不是在查它；引用机器人的消息也一样。"""
+    """「@麦麦 /卡片」里的 @ 是在叫机器人，不是在查它；「/卡片 @麦麦」查的才是它。"""
 
-    def target(*segments: tuple[str, dict[str, str]]) -> str:
+    def target(*segments: tuple[str, object]) -> str:
         raw = [{"type": kind, "data": data} for kind, data in segments]
         return affinity._extract_target_user_id({"message": {"account_id": "777", "raw_message": raw}})
 
     bot = ("at", {"target_user_id": "777"})
     other = ("at", {"target_user_id": "10003"})
-    text = ("text", {"text": "/卡片"})
+    text = ("text", "/卡片")  # 宿主的文字段，data 就是字符串
     assert target(bot, text) == ""
+    assert target(("text", " "), bot, text) == ""
     assert target(bot, text, other) == "10003"
-    assert target(("reply", {"target_message_sender_id": "777"}), bot, text) == ""
-    assert target(("reply", {"target_message_sender_id": "10003"}), bot, text) == "10003"
+    assert target(text, bot) == "777"
+    assert target(bot, text, bot) == "777"
 
     inst = _plugin_on(_FakeHost(people=[_person("10001", "小明"), _person("10003", "小红")]))
 
-    async def card_of(*segments: tuple[str, dict[str, str]]) -> str:
+    async def card_of(*segments: tuple[str, object]) -> str:
         raw = [{"type": kind, "data": data} for kind, data in segments]
         ref, error = await inst._resolve_query_target(
             {"platform": "qq", "user_id": "10001", "message": {"account_id": "777", "raw_message": raw}}
@@ -1457,6 +1453,7 @@ def test_a_command_passes_over_the_bot_itself() -> None:
 
     assert asyncio.run(card_of(bot, text)) == "10001"
     assert asyncio.run(card_of(bot, text, other)) == "10003"
+    assert asyncio.run(card_of(text, bot)) == "777"
     inst._allow_query_others = False
     assert asyncio.run(card_of(bot, text)) == "10001"
     print("ok: a command passes over the bot itself")
