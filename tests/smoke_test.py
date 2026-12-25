@@ -1756,6 +1756,23 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
     print("ok: digits are an account only when somebody has it")
 
 
+def test_the_prompts_forbid_making_things_up() -> None:
+    """建档和刷新都要说清没依据的事不编；带着旧笔记刷新时，里面别人的事不能留。"""
+    host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 6, "description": "旧笔记"}')
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001")
+        await inst._load_or_create(ref, "s1")
+        await inst._refresh_record(ref, "s1")
+
+    asyncio.run(run())
+    cold, refresh = host.prompts
+    assert all("没有依据的事不要编" in prompt and "还不熟" in prompt for prompt in (cold, refresh))
+    assert "只保留确实在说 ta 的内容" in refresh.split("既有简介", 1)[1] and "既有简介" not in cold
+    print("ok: the prompts forbid making things up")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -1831,6 +1848,7 @@ def main() -> None:
     test_a_refresh_without_an_answer_changes_nothing()
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
+    test_the_prompts_forbid_making_things_up()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 

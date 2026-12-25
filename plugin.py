@@ -213,6 +213,7 @@ DEFAULT_COLD_START_PROMPT_TEMPLATE = """你是印象卡片模块，是名为「{
   - 在聊天记录中，不同的人正在互动，（{nickname}也是一位参与的用户），请注意辨别不同用户的身份。
 {recent_chat}
 {refresh_guidance}{existing_block}
+简介里没有依据的事不要编：不了解 ta 就直说还不熟（语气可以照样俏皮）。
 请只输出一个 JSON 对象（不要输出任何额外文字、解释或代码块标记），格式如下：
 {{"total": 数字, "scores": {{{scores_keys_doc}}}, "description": "用你的口吻写的人物简介，{size_limit}字以内"}}"""
 
@@ -3857,6 +3858,7 @@ class AffinityPlugin(MaiBotPlugin):
             lines.append(f"- {dim.label}：{_fmt_num(existing.scores.get(dim.key, self._default_score))}")
         if existing.description:
             lines.append(f"- 既有简介：{existing.description}")
+            lines.append("（既有简介里可能混有别人的事，只保留确实在说 ta 的内容。）")
         return "\n".join(lines) + "\n"
 
     async def _recent_chat_text(self, ref: PersonRef, stream_id: str, *, hours: int, limit: int) -> str:
