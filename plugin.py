@@ -413,11 +413,11 @@ def _collect_person_identity_items(ref: PersonRef) -> list[tuple[str, str]]:
 
     add_name("平台昵称", ref.user_nickname)
     add_name("麦麦起的别名", ref.person_name)
-    add_name("建档时的别名", ref.registered_name)
     for group_id, card in ref.group_cardname_entries:
         label = f"群名片（群 {group_id}）" if group_id else "群名片"
         add_name(label, card)
-    add_name("印象档案显示名", ref.stored_name)
+    for name in ref.remembered_names:
+        add_name("以前的称呼", name)
     person_id = str(ref.person_id or "").strip()
     if person_id and person_id != user_id:
         items.append(("内部人物 ID", person_id))
@@ -1919,9 +1919,8 @@ class PersonRef:
     user_id: str
     user_nickname: str = ""
     person_name: str = ""  # 麦麦现在给 ta 起的别名
-    # 记着的旧称呼：建档时的别名、档案里存的名字。现在归了别人的是空串（见 _known_people）
-    registered_name: str = ""
-    stored_name: str = ""
+    # 记着的旧称呼：建档时的别名和昵称、档案里存的名字。现在归了别人的不在里面（见 _known_people）
+    remembered_names: list[str] = field(default_factory=list)
     individual_id: str = ""  # 宿主里合并过的几个账号共用一个
     registered: bool = False  # 宿主的人物表里有 ta；只打过命令的人没有
     group_cardnames: list[str] = field(default_factory=list)
@@ -1930,7 +1929,8 @@ class PersonRef:
 
     @property
     def display_name(self) -> str:
-        return self.person_name or self.user_nickname or self.stored_name or self.user_id or self.person_id
+        names = (self.person_name, self.user_nickname, *self.remembered_names, self.user_id)
+        return next(filter(None, names), self.person_id)
 
     def current_names(self, group_id: str = "") -> list[str]:
         """ta 现在的称呼：别名、平台昵称、群名片。给了 group_id 时，别的群里的名片不算。"""
@@ -1986,15 +1986,17 @@ def _message_timestamp(msg: Mapping[str, Any]) -> float:
         return 0.0
 
 
-def _message_user(msg: Mapping[str, Any]) -> tuple[str, str, str]:
+def _message_user(msg: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """发送者的 (平台, 账号, 昵称, 群名片)；没有的是空串。"""
     info = msg.get("message_info") if isinstance(msg.get("message_info"), Mapping) else {}
     user = info.get("user_info") if isinstance(info, Mapping) else {}
     if not isinstance(user, Mapping):
         user = {}
     platform = str(msg.get("platform") or "").strip()
     user_id = str(user.get("user_id") or msg.get("user_id") or "").strip()
-    nickname = str(user.get("user_nickname") or user.get("user_cardname") or user_id).strip()
-    return platform, user_id, nickname
+    nickname = str(user.get("user_nickname") or "").strip()
+    cardname = str(user.get("user_cardname") or "").strip()
+    return platform, user_id, nickname, cardname
 
 
 def extract_speakers_newest_first(
@@ -2008,10 +2010,11 @@ def extract_speakers_newest_first(
     for item in messages:
         if not isinstance(item, Mapping):
             continue
-        platform, user_id, nickname = _message_user(item)
+        platform, user_id, nickname, cardname = _message_user(item)
         if not user_id or user_id == bot:
             continue
-        rows.append((_message_timestamp(item), SpeakerStub(platform=platform, user_id=user_id, nickname=nickname or user_id)))
+        name = nickname or cardname or user_id
+        rows.append((_message_timestamp(item), SpeakerStub(platform=platform, user_id=user_id, nickname=name)))
     rows.sort(key=lambda r: r[0], reverse=True)
     seen: set[tuple[str, str]] = set()
     out: list[SpeakerStub] = []
@@ -2557,7 +2560,7 @@ class AffinityPlugin(MaiBotPlugin):
     # ------------------------------------------------------------------ #
     # 人物解析
     # ------------------------------------------------------------------ #
-    async def _person_from_user(self, platform: str, user_id: str) -> Optional[PersonRef]:
+    async def _person_from_user(self, platform: str, user_id: str, stream_id: str = "") -> Optional[PersonRef]:
         platform = (platform or "qq").strip()
         user_id = str(user_id or "").strip()
         if not user_id:
@@ -2565,18 +2568,48 @@ class AffinityPlugin(MaiBotPlugin):
         person_id = await self.ctx.person.get_id(platform, user_id)
         if not person_id:
             return None
-        people = await self._known_people()
+        people = await self._known_people(await self._recent_nicknames(stream_id))
         return people.get(person_id) or PersonRef(
             person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id
         )
 
-    async def _known_people(self) -> dict[str, PersonRef]:
+    async def _recent_nicknames(self, stream_id: str) -> Optional[dict[tuple[str, str], str]]:
+        """最近在这个聊天里发过消息的人现在的昵称：{(平台, 账号): 最新一条消息里的昵称}。读不到时返回 None。
+
+        宿主人物表里的昵称停在第一次见到 ta 的时候，消息里带的才是发送者当时的。
+        不算数的：机器人自己的消息（宿主填的是配置里的名字）；通知（有的适配器填缓存着的旧昵称）；
+        跟账号一样的昵称（适配器拿不到昵称时拿账号顶替）。
+        """
+        if not stream_id:
+            return {}
+        try:
+            # 只取最新的 512 条：宿主按条数给麦麦看的上下文最多 300 条（max_context_size），麦麦看得到的人都在里面。
+            # 不限时间：消息再旧，也不会比人物表里第一次见到的昵称更旧。
+            raw: Any = await self.ctx.message.get_by_time_in_chat(
+                stream_id, "0", str(time.time()), limit=DEFAULT_RECENT_MESSAGES_LIMIT, filter_mai=True
+            )
+        except Exception as exc:
+            raw = exc
+        messages = _unwrap_list_result(raw)
+        if messages is None:
+            self.ctx.logger.warning("读不到最近的消息，不知道大家现在的昵称 stream=%s: %s", stream_id, raw)
+            return None
+        nicknames: dict[tuple[str, str], str] = {}
+        for msg in messages:  # 宿主按从旧到新给，后来的盖掉先前的
+            platform, user_id, nickname, _ = _message_user(msg)
+            if nickname and nickname != user_id and not msg.get("is_notify"):
+                nicknames[platform, user_id] = nickname
+        return nicknames
+
+    async def _known_people(self, nicknames: Optional[Mapping[tuple[str, str], str]]) -> dict[str, PersonRef]:
         """可能被提到的所有人，按 person_id 一人一条：宿主人物表里的，加上只有档案的（只打过命令的人）。
 
-        ta 现在的称呼以宿主为准。建档时的别名和档案里存的名字只是记着的旧称呼，现在归了别人就清空。
-        不设条数上限：漏掉一个人，就会把重名当成唯一。读不到时报错，不当作「没有这个人」。
+        nicknames 是 _recent_nicknames 给的：最近说过话的人，昵称以那里的为准，其余的人以人物表为准。
+        建档时的别名和昵称、档案里存的名字只是记着的旧称呼，现在归了别人就去掉。
+        不设条数上限：漏掉一个人，就会把重名当成唯一。读不到人物表时报错，不当作「没有这个人」。
         """
         assert self._store is not None
+        nicknames = nicknames or {}
         rows = await self._read_table("PersonInfo")
         # PersonInfo 的 person_name 停在建档时，现在的别名在 Individual；1.4.0 及以前没有这张表，person_name 就是现在的
         individuals = await self._read_table("Individual") if any(row.get("individual_id") for row in rows) else []
@@ -2584,14 +2617,21 @@ class AffinityPlugin(MaiBotPlugin):
         people: dict[str, PersonRef] = {}
         for row in rows:
             person_id = str(row["person_id"])
+            platform = str(row.get("platform") or "qq")
+            user_id = str(row.get("user_id") or "")
             registered_name = str(row.get("person_name") or "").strip()
+            first_nickname = str(row.get("user_nickname") or "").strip()
+            alias = aliases.get(row.get("individual_id")) or registered_name
+            nickname = nicknames.get((platform, user_id), first_nickname)
+            if nickname != first_nickname and alias == first_nickname:
+                alias = ""  # 宿主建档时拿昵称当别名；没有人另外起过，它就跟那个昵称一起旧了
             people[person_id] = PersonRef(
                 person_id=person_id,
-                platform=str(row.get("platform") or "qq"),
-                user_id=str(row.get("user_id") or ""),
-                user_nickname=str(row.get("user_nickname") or "").strip(),
-                person_name=aliases.get(row.get("individual_id")) or registered_name,
-                registered_name=registered_name,
+                platform=platform,
+                user_id=user_id,
+                user_nickname=nickname,
+                person_name=alias,
+                remembered_names=[registered_name, first_nickname],
                 individual_id=str(row.get("individual_id") or person_id),
                 registered=True,
                 group_cardnames=_parse_group_cardnames(row.get("group_cardname")),
@@ -2600,22 +2640,27 @@ class AffinityPlugin(MaiBotPlugin):
         for person_id, platform, user_id, stored_name in await self._store.identities():
             ref = people.setdefault(
                 person_id,
-                PersonRef(person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id),
+                PersonRef(
+                    person_id=person_id,
+                    platform=platform,
+                    user_id=user_id,
+                    user_nickname=nicknames.get((platform, user_id), ""),
+                    individual_id=person_id,
+                ),
             )
-            ref.stored_name = stored_name.strip()
+            ref.remembered_names.append(stored_name.strip())
 
         bearers: dict[str, set[str]] = {}
         for ref in people.values():
             for name in ref.current_names():
                 bearers.setdefault(name.casefold(), set()).add(ref.individual_id)
 
-        def still_theirs(ref: PersonRef, name: str) -> str:
-            now = bearers.get(name.casefold())
-            return name if now is None or ref.individual_id in now else ""
-
         for ref in people.values():
-            ref.registered_name = still_theirs(ref, ref.registered_name)
-            ref.stored_name = still_theirs(ref, ref.stored_name)
+            ref.remembered_names = [
+                name
+                for name in ref.remembered_names
+                if name and ref.individual_id in bearers.get(name.casefold(), {ref.individual_id})
+            ]
         return people
 
     async def _read_table(self, model_name: str) -> list[Mapping[str, Any]]:
@@ -2624,7 +2669,7 @@ class AffinityPlugin(MaiBotPlugin):
             raise RuntimeError(f"读取宿主的 {model_name} 表失败")
         return [row for row in rows if isinstance(row, Mapping)]
 
-    async def _load_memory_for_generation(self, ref: PersonRef) -> None:
+    async def _load_memory_for_generation(self, ref: PersonRef, stream_id: str) -> None:
         """冷启动 / 刷新前加载长期记忆（含 knowledge.search）；仅发卡不调用。"""
         db_raw: Any = None
         info = await self.ctx.db.get(
@@ -2634,9 +2679,9 @@ class AffinityPlugin(MaiBotPlugin):
         )
         if isinstance(info, Mapping):
             db_raw = info.get("memory_points")
-        ref.memory_points = await self._load_memory_points(ref, db_raw)
+        ref.memory_points = await self._load_memory_points(ref, db_raw, stream_id)
 
-    async def _load_memory_points(self, ref: PersonRef, db_raw: Any) -> list[str]:
+    async def _load_memory_points(self, ref: PersonRef, db_raw: Any, stream_id: str) -> list[str]:
         """从 PersonInfo 与 A_Memorix（经 knowledge.search）加载长期记忆，供冷启动 / 刷新 LLM 提示词使用。"""
         cold = self.config.cold_start
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
@@ -2648,7 +2693,7 @@ class AffinityPlugin(MaiBotPlugin):
                     legacy_points = _parse_memory_points(value)
             except Exception as exc:
                 self.ctx.logger.debug("person.get_value(memory_points) 失败 person_id=%s: %s", ref.person_id, exc)
-        memorix_points = await self._memory_points_from_memorix_search(ref)
+        memorix_points = await self._memory_points_from_memorix_search(ref, stream_id)
         points = _merge_memory_points(legacy_points, memorix_points, max_items=max_items)
         if not points:
             self.ctx.logger.info(
@@ -2689,7 +2734,7 @@ class AffinityPlugin(MaiBotPlugin):
             return []
         return _memory_points_from_knowledge_content(content)
 
-    async def _memory_points_from_memorix_search(self, ref: PersonRef) -> list[str]:
+    async def _memory_points_from_memorix_search(self, ref: PersonRef, stream_id: str) -> list[str]:
         """按 ta 的称呼和账号检索长期记忆（knowledge.search，底层 A_Memorix），只留点名说到 ta 的。
 
         宿主返回的只有正文，不写是谁的；1.4 的宿主在没有一条属于 ta 时，还会把所有人的都给出来。
@@ -2699,12 +2744,12 @@ class AffinityPlugin(MaiBotPlugin):
         per_limit = _eint(cold.memory_search_limit, DEFAULT_MEMORY_SEARCH_LIMIT, minimum=1)
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
         names = _identifying_names(ref)
+        people = await self._known_people(await self._recent_nicknames(stream_id))
         other_names = [
             name
-            for other in (await self._known_people()).values()
+            for other in people.values()
             if other.individual_id != ref.individual_id
-            for name in (*other.current_names(), other.registered_name, other.stored_name)
-            if name
+            for name in (*other.current_names(), *other.remembered_names)
         ]
         merged: list[str] = []
         for query in names:
@@ -2722,18 +2767,19 @@ class AffinityPlugin(MaiBotPlugin):
         target 可为：空（私聊的对方）、账号、昵称 / 别名 / 群名片，或 person_id。
         """
         platform, caller_uid, group_id = _caller_identity(kwargs)
+        stream_id = _resolve_stream_id(kwargs)
         target = str(target or "").strip()
 
         if not target:
             if not caller_uid:
                 return None, "没有指定对象。群聊里必须在 target 写明是谁（QQ 号、昵称、别名或群名片）。"
-            ref = await self._person_from_user(platform, caller_uid)
+            ref = await self._person_from_user(platform, caller_uid, stream_id)
             return (ref, "") if ref else (None, "找不到对方的人物信息。")
 
-        return await self._person_from_text(platform, target, group_id=group_id)
+        return await self._person_from_text(platform, target, group_id=group_id, stream_id=stream_id)
 
     async def _person_from_text(
-        self, platform: str, text: str, *, group_id: str = ""
+        self, platform: str, text: str, *, group_id: str = "", stream_id: str = ""
     ) -> tuple[Optional[PersonRef], str]:
         """文字指称的人，返回 (人物, 错误说明)。对得上不止一个人时谁也不选，否则分数和笔记会记到另一个人头上。
 
@@ -2741,10 +2787,16 @@ class AffinityPlugin(MaiBotPlugin):
         和只有档案的人的账号。昵称可以是「2333」；随手打的数字不能建出一个没有人的档案。
         """
         name = _normalize_person_target(text)
-        people = await self._known_people()
+        nicknames = await self._recent_nicknames(stream_id)
+        people = await self._known_people(nicknames)
         account = people.get(await self.ctx.person.get_id(platform, name)) if name else None
         if account is not None and account.registered:
             return account, ""
+        if nicknames is None:
+            return None, (
+                f"读不到最近的消息，分不清现在谁叫「{name}」，什么都没有做。"
+                "请改用对方的账号（QQ 号）；用命令时也可以 @ 对方。"
+            )
 
         everybody = people.values()
         matches = (
@@ -2753,10 +2805,7 @@ class AffinityPlugin(MaiBotPlugin):
             or [
                 ref
                 for ref in everybody
-                if any(
-                    _names_equal(name, own)
-                    for own in (ref.registered_name, ref.stored_name, ref.user_id, ref.person_id)
-                )
+                if any(_names_equal(name, own) for own in (*ref.remembered_names, ref.user_id, ref.person_id))
             ]
         )
         if len(matches) > 1 and group_id:
@@ -3521,6 +3570,7 @@ class AffinityPlugin(MaiBotPlugin):
     async def _resolve_query_target(self, kwargs: dict[str, Any]) -> tuple[Optional[PersonRef], str]:
         """命令查询的对象解析：自己 / @他人 / 名字（受 allow_query_others 约束）。"""
         platform, caller_uid, group_id = _caller_identity(kwargs)
+        stream_id = _resolve_stream_id(kwargs)
         matched = kwargs.get("matched_groups") or {}
         target_text = _normalize_person_target(str(matched.get("target") or ""))
         at_uid = _extract_target_user_id(kwargs)
@@ -3530,14 +3580,14 @@ class AffinityPlugin(MaiBotPlugin):
             return None, "当前只允许查询自己的卡片哦。"
 
         if at_uid:
-            ref = await self._person_from_user(platform, at_uid)
+            ref = await self._person_from_user(platform, at_uid, stream_id)
             return (ref, "") if ref else (None, "找不到 @ 的那个人。")
         if target_text:
-            return await self._person_from_text(platform, target_text, group_id=group_id)
+            return await self._person_from_text(platform, target_text, group_id=group_id, stream_id=stream_id)
 
         if not caller_uid:
             return None, "拿不到你的身份信息。"
-        ref = await self._person_from_user(platform, caller_uid)
+        ref = await self._person_from_user(platform, caller_uid, stream_id)
         return (ref, "") if ref else (None, "找不到你的人物信息。")
 
     # ------------------------------------------------------------------ #
@@ -3737,7 +3787,7 @@ class AffinityPlugin(MaiBotPlugin):
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
     ) -> Optional[dict[str, Any]]:
         """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。"""
-        await self._load_memory_for_generation(ref)
+        await self._load_memory_for_generation(ref, stream_id)
         cold = self.config.cold_start
         task_name = _estr(cold.model, DEFAULT_COLD_START_MODEL)
         is_refresh = existing is not None
@@ -4223,10 +4273,9 @@ def _identifying_names(ref: PersonRef) -> list[str]:
     for value in (
         ref.display_name,
         ref.person_name,
-        ref.registered_name,
         ref.user_nickname,
         *ref.group_cardnames,
-        ref.stored_name,
+        *ref.remembered_names,
         ref.user_id,
     ):
         name = value.strip()

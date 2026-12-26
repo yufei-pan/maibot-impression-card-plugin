@@ -358,7 +358,7 @@ def test_helpers() -> None:
             user_nickname="Nick",
             person_name="Alias",
             group_cardnames=["CardA", "nick", "安"],
-            stored_name="旧名",
+            remembered_names=["旧名"],
         ),
     ) == ["Alias", "Nick", "CardA", "旧名", "99"]
     assert affinity._format_memory_block(["甲", "乙"], max_chars=100) == "  - 甲\n  - 乙"
@@ -385,7 +385,7 @@ def test_helpers() -> None:
         person_name="demonte",
         group_cardname_entries=[("111", "小麦"), ("222", "大麦"), ("", "kes")],
         group_cardnames=["小麦", "大麦"],
-        stored_name="小麦",
+        remembered_names=["小麦"],
     )
     identities = affinity._format_person_identities(ref)
     assert "123456789" in identities
@@ -1136,7 +1136,10 @@ class _FakeHost:
     """离线宿主：照 v1.4.11 / v1.5.0 经 SDK 归一化后的返回值应答，并记下插件发出去的东西。
 
     人物、聊天、记忆全是编的。``on_llm`` 在模型「思考」期间被调用，用来模拟同时发生的改动。
+    ``messages`` 从旧到新，每条是 (账号, 发送者当时的昵称, 正文)；设成 None 就是读不到。
     """
+
+    bot_account = "99999"
 
     def __init__(self, *, people=(), memories=(), messages=(), reply="{}", accepts=True):
         from types import SimpleNamespace
@@ -1201,8 +1204,11 @@ class _FakeHost:
             return dict(rows[0]) if rows else None
         return [dict(row) for row in (rows[:limit] if limit else rows)]
 
-    async def _get_by_time_in_chat(self, _chat_id, start_time, end_time, limit=0):
-        assert float(start_time) < float(end_time)
+    async def _get_by_time_in_chat(self, chat_id, start_time, end_time, limit=0, filter_mai=False):
+        assert chat_id and float(start_time) < float(end_time)
+        if self.messages is None:
+            return {"success": False, "error": "down"}
+        rows = [row for row in self.messages if not (filter_mai and row[0] == self.bot_account)]
         return [
             {
                 "timestamp": end_time,
@@ -1211,7 +1217,7 @@ class _FakeHost:
                 "is_command": text.startswith("/"),
                 "is_notify": text.startswith("[通知]"),
             }
-            for user_id, nickname, text in self.messages[-limit:]
+            for user_id, nickname, text in rows[-limit:]
         ]
 
     async def _build_readable(self, messages=None, *, chat_id, start_time, end_time, limit):
@@ -1714,7 +1720,7 @@ def test_the_alias_in_use_is_the_current_one() -> None:
     async def run() -> None:
         assert "明哥" in (await inst.adjust_score(delta=1, target="明哥"))["content"]
         ref = await inst._person_from_user("qq", "10001")
-        assert (ref.display_name, ref.registered_name) == ("明哥", "阿明")
+        assert ref.display_name == "明哥" and "阿明" in ref.remembered_names
         await inst._refresh_record(ref, "s1")
         assert "明哥周末去爬山" in host.prompts[-1] and "阿明养了一只橘猫" in host.prompts[-1]
         assert "小红对花生过敏" not in host.prompts[-1] and "明哥" in host.queries
@@ -1814,6 +1820,131 @@ def test_a_name_of_now_beats_a_remembered_one() -> None:
     assert resolve(two, {}, {"10009": "老周"}, "老周") == "10009"
     assert resolve(two, {"10002": "老周"}, {"10009": "老周"}, "老周") == "10002"
     print("ok: a name of now beats a remembered one")
+
+
+def _scored(host: _FakeHost, target: str, **kwargs: object) -> tuple[str, str]:
+    """在群里给 target 打 9 分，返回 (分数变了的人的账号, 工具的回答)。"""
+    inst = _plugin_on(host)
+    answer = asyncio.run(inst.set_score(value=9, target=target, **{"group_id": "g1", "stream_id": "s1", **kwargs}))
+    changed = [user_id for _pid, _platform, user_id, _name in inst._store._identities_sync()]
+    return "".join(changed), answer["content"]
+
+
+def test_a_nickname_belongs_to_who_carries_it_now() -> None:
+    """宿主的人物表停在第一次见到的昵称（别名也照抄它）；最近的消息里带着的才是现在的。
+
+    10001 第一次来时叫小明，现在叫老王；10002 第一次来时叫阿强，现在叫小明。
+    """
+    people = [_person("10001", "小明"), _person("10002", "阿强")]
+    first, second = ("10001", "老王", "早"), ("10002", "小明", "早上好")
+
+    def scored(target: str, *messages: tuple[str, str, str], **kwargs: object) -> tuple[str, str]:
+        return _scored(_FakeHost(people=people, messages=messages), target, **kwargs)
+
+    # 两个人最近都说过话
+    user_id, answer = scored("小明", first, second)
+    assert user_id == "10002", answer
+    user_id, answer = scored("老王", first, second)
+    assert user_id == "10001" and "老王" in answer and "小明" not in answer, answer
+    assert scored("阿强", first, second)[0] == "10002", "没有别人叫阿强，旧昵称还找得到 ta"
+    # 只有 10002 说过话：不知道 10001 改了名，两个人都叫小明，谁也不改
+    user_id, answer = scored("小明", second)
+    assert user_id == "" and "不止一个" in answer and "账号" in answer, answer
+    # 只有 10001 说过话，没有别人叫小明：新旧昵称都是 ta
+    assert scored("小明", first)[0] == scored("老王", first)[0] == "10001"
+    # 没人说过话，或者不知道是哪个聊天：照人物表
+    assert scored("小明")[0] == "10001" and "找不到" in scored("老王")[1]
+    assert scored("小明", first, second, stream_id="")[0] == "10001"
+    # 账号不靠名字，私聊省略 target 时的对方也是：照旧
+    assert scored("10001", first, second)[0] == "10001" and scored("@10002", first, second)[0] == "10002"
+    private = {"group_id": "", "user_id": "10002"}
+    assert scored("", second, **private)[0] == scored("阿强", second, **private)[0] == "10002"
+    # 私聊里对方改叫小明了，同样不会记到 10001 头上
+    assert scored("小明", second, **private)[0] == ""
+
+    # 以最新的一条为准；通知里的昵称可能是旧的，跟账号一样的不是昵称
+    for later in (("10002", "阿强", "[通知] 阿强戳了戳麦麦"), ("10002", "10002", "晚安")):
+        assert scored("小明", ("10002", "强强", "在"), first, second, later)[0] == "10002", later
+    # 只打过命令、有档案的人，命令里也带着 ta 现在的昵称
+    host = _FakeHost(people=people[:1], messages=[first, ("10009", "小明", "/卡片")])
+    inst = _plugin_on(host)
+
+    async def by_command() -> None:
+        await inst._store.upsert(affinity.AffinityRecord(person_id="qq_10009", platform="qq", user_id="10009"))
+        await inst.set_score(value=9, target="小明", group_id="g1", stream_id="s1")
+        assert (await inst._store.get("qq_10009")).total == 9 and await inst._store.get("pid-10001") is None
+
+    asyncio.run(by_command())
+    # 机器人自己的消息带的是配置里的名字，不是谁的昵称
+    bot = _person(_FakeHost.bot_account, "小机")
+    host = _FakeHost(people=[bot, *people], messages=[(_FakeHost.bot_account, "麦麦", "我在"), ("10002", "麦麦", "我也是麦麦")])
+    assert _scored(host, "麦麦")[0] == "10002"
+    print("ok: a nickname belongs to who carries it now")
+
+
+def test_a_given_alias_outlives_a_new_nickname() -> None:
+    """主人另外起过的别名不随昵称变；卡面、档案和记忆检索用的是同一份现在的昵称。"""
+    memories = ["老王买了一台相机", "小明怕黑", "明哥周末去爬山", "隔壁老王在学小提琴"]
+    people = [_person("10001", "小明"), _person("10002", "阿强")]
+    messages = [("10001", "老王", "早")]
+
+    def seen(*messages: tuple[str, str, str], alias: str = "") -> tuple[str, str, str]:
+        """刷新 10001 之后的 (档案文字, 提示词, 卡面)。"""
+        host = _FakeHost(people=people, memories=memories, messages=messages, reply='{"total": 6}')
+        if alias:
+            host.aliases["pid-10001"] = alias
+        inst = _plugin_on(host)
+
+        async def run() -> tuple[str, str, str]:
+            detail = (await inst.refresh_impression(target="10001", group_id="g1", stream_id="s1"))["content"]
+            ref = await inst._person_from_user("qq", "10001", "s1")
+            card = await inst._build_card_html(ref, await inst._store.get("pid-10001"), "", "")
+            return detail, host.prompts[0], card
+
+        return asyncio.run(run())
+
+    detail, prompt, card = seen(*messages, alias="明哥")
+    assert "明哥 的好感度档案" in detail and "QQ 昵称：老王" in detail and "别名：明哥" in detail, detail
+    assert "老王" in card and "「明哥」" in card and "小明" not in card
+    assert all(line in prompt for line in memories), "新昵称、旧昵称、别名写下的记忆都用得上"
+    # 没人起过别名：宿主照抄的那个跟旧昵称一起旧了，不再当别名显示
+    detail, prompt, card = seen(*messages)
+    assert "老王 的好感度档案" in detail and "小明" not in detail and "小明" not in card
+    assert "老王买了一台相机" in prompt and "小明怕黑" in prompt
+    assert "以前的称呼：小明" in prompt and "隔壁老王在学小提琴" in prompt
+    # 小明现在是别人的昵称：说小明的记忆不再算到 ta 头上
+    prompt = seen(*messages, ("10002", "小明", "早"))[1]
+    assert "老王买了一台相机" in prompt and "小明怕黑" not in prompt and "称呼：小明" not in prompt
+    # 别人现在的昵称含着 ta 的，说的是那个人
+    prompt = seen(*messages, ("10002", "隔壁老王", "早"))[1]
+    assert "老王买了一台相机" in prompt and "隔壁老王在学小提琴" not in prompt
+    print("ok: a given alias outlives a new nickname")
+
+
+def test_unreadable_messages_stop_only_what_goes_by_name() -> None:
+    """读不到最近的消息就不知道现在谁叫什么：按名字找的不改也不猜；自己、@ 和账号不靠名字，照常。"""
+    people = [_person("10001", "小明"), _person("10002", "阿强")]
+
+    async def down(*_args: object, **_kwargs: object) -> object:
+        raise TimeoutError("down")
+
+    for broken in (False, True):  # 宿主报失败，或者调用本身抛错
+        host = _FakeHost(people=people)
+        host.messages = None
+        if broken:
+            host.ctx.message.get_by_time_in_chat = down
+        user_id, answer = _scored(host, "小明")
+        assert user_id == "" and "什么都没有做" in answer and "账号" in answer and "@" in answer, answer
+        assert _scored(host, "10002")[0] == "10002"
+
+        inst = _plugin_on(host)
+        command = {"platform": "qq", "user_id": "10001", "group_id": "g1", "stream_id": "s1"}
+        at = {"raw_message": [{"type": "text", "data": "/卡片"}, {"type": "at", "data": {"target_user_id": "10002"}}]}
+        assert asyncio.run(inst.cmd_card(**command))[0] is True
+        assert asyncio.run(inst.cmd_card(**command, message=at))[0] is True
+        result = asyncio.run(inst.cmd_card(**command, matched_groups={"target": "小明"}))
+        assert result[0] is False and "什么都没有做" in host.sent[-1][1], result
+    print("ok: unreadable messages stop only what goes by name")
 
 
 def test_somebody_the_host_does_not_know_keeps_a_card() -> None:
@@ -2030,6 +2161,9 @@ def main() -> None:
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
     test_a_name_of_now_beats_a_remembered_one()
+    test_a_nickname_belongs_to_who_carries_it_now()
+    test_a_given_alias_outlives_a_new_nickname()
+    test_unreadable_messages_stop_only_what_goes_by_name()
     test_somebody_the_host_does_not_know_keeps_a_card()
     test_other_people_are_known_by_their_names_of_now()
     test_the_prompts_forbid_making_things_up()
