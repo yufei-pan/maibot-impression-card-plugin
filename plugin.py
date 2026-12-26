@@ -4007,7 +4007,7 @@ class AffinityPlugin(MaiBotPlugin):
         lines: list[str] = []
         for user_id, name, when, msg in said:
             text = str(msg.get("processed_plain_text") or "")
-            unmarked = "[回复了" not in text
+            unmarked = "[回复了" not in text and "[回复消息]" not in text  # 后一个是麦麦引了找不到的消息时写的
             quoted: Optional[tuple[str, str]] = None  # 这条引用的是谁；不知道是谁时是两个空串
             done = 0  # 各段按先后写进正文，从上一段之后找
             for part in msg.get("raw_message") or ():
@@ -4033,7 +4033,7 @@ class AffinityPlugin(MaiBotPlugin):
                 if content and (at := text.find(content, done)) >= 0:
                     done = at + len(content)
             if quoted is not None and unmarked and quoted[0] != user_id:
-                # 旧版宿主把引用的原话直接接在正文开头，看着像这个人说的
+                # 引用的原话直接接在正文开头（旧版宿主；麦麦自己发的引用回复，各版本都是），看着像这个人说的
                 whose = f"了{shown(*quoted)}的消息" if quoted[0] else ""
                 text = f"（引用回复{whose}，开头可能是被引用的原话，不是这个人说的）{text}"
             # 一条消息只占一行：正文里能换行的话，谁都能假造一行别人说的话

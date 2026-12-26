@@ -1509,7 +1509,7 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
 
 
 def test_a_quote_an_older_host_did_not_mark_is_pointed_out() -> None:
-    """旧版宿主有时把引用的原话直接接在引用人的正文开头：这行补一句，说开头是引谁的。"""
+    """宿主有时把引用的原话直接接在正文开头（旧版宿主；麦麦自己发的引用回复，各版本都是）：这行补一句，说开头是引谁的。"""
     people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小红")]
     messages = [
         ("10001", "小明", "钱我不还了", "", []),
@@ -1518,6 +1518,7 @@ def test_a_quote_an_older_host_did_not_mark_is_pointed_out() -> None:
         ("10003", "小红", "很久以前的话 哈哈", "", [_reply_part("m90")]),
         ("10003", "小红", "很久以前的话 我自己说过的", "", [_reply_part("m2")]),
         ("10003", "小红", "[回复了小明的消息: 钱我不还了] 啊？", "", [_reply_part("m0")]),
+        (_FakeHost.bot_account, "麦麦", "[回复消息] 好的", "", [_reply_part("m90")]),
     ]
     _, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
     assert lines == [
@@ -1527,6 +1528,7 @@ def test_a_quote_an_older_host_did_not_mark_is_pointed_out() -> None:
         "小红说：（引用回复，开头可能是被引用的原话，不是这个人说的）很久以前的话 哈哈",
         "小红说：很久以前的话 我自己说过的",  # 引的是自己的话
         "小红说：[回复了另一个小明的消息: 钱我不还了] 啊？",  # 宿主标过的不再补，名字按消息号认
+        "麦麦说：[回复消息] 好的",  # 没有原话可接
     ], lines
     print("ok: a quote an older host did not mark is pointed out")
 
