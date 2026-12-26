@@ -30,6 +30,7 @@ import tomllib
 import unicodedata
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -1780,15 +1781,19 @@ class NudgeOutcome:
 class AffinityStore:
     """好感度数据的 SQLite 封装。
 
-    所有读写经一把 ``asyncio.Lock`` 串行化，并通过 ``asyncio.to_thread``
-    避免阻塞事件循环。``scores`` 以 JSON 文本存储，按维度 key 取用，
-    天然支持运行时增删改维度而不丢数据。
+    读写都排在同一个线程里，一次一个：两处同时用一个连接，会读成空的或别人的那一行。
+    ``lock`` 管的是另一件事：先读再改再写的那一段不能被别的改动插进来，要改的人自己拿。
+    ``scores`` 以 JSON 文本存储，按维度 key 取用，天然支持运行时增删改维度而不丢数据。
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.lock = asyncio.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="impression-db")
+
+    async def _run(self, func: Callable[..., Any], *args: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(self._thread, func, *args)
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -1820,6 +1825,7 @@ class AffinityStore:
         return self._conn
 
     def close(self) -> None:
+        self._thread.shutdown()
         if self._conn is not None:
             self._conn.close()
             self._conn = None
@@ -1881,10 +1887,10 @@ class AffinityStore:
         conn.commit()
 
     async def get(self, person_id: str) -> Optional[AffinityRecord]:
-        return await asyncio.to_thread(self._get_sync, person_id)
+        return await self._run(self._get_sync, person_id)
 
     async def identities(self) -> list[tuple[str, str, str, str]]:
-        return await asyncio.to_thread(self._identities_sync)
+        return await self._run(self._identities_sync)
 
     def _identities_sync(self) -> list[tuple[str, str, str, str]]:
         """每份档案是谁的：(person_id, platform, user_id, display_name)。"""
@@ -1892,7 +1898,7 @@ class AffinityStore:
         return [(row[0], row[1] or "", row[2] or "", row[3] or "") for row in rows]
 
     async def upsert(self, record: AffinityRecord) -> None:
-        await asyncio.to_thread(self._upsert_sync, record)
+        await self._run(self._upsert_sync, record)
 
     def _get_proactive_last_fired_sync(self, stream_id: str) -> Optional[float]:
         conn = self._connect()
@@ -1916,10 +1922,10 @@ class AffinityStore:
         conn.commit()
 
     async def get_proactive_last_fired(self, stream_id: str) -> Optional[float]:
-        return await asyncio.to_thread(self._get_proactive_last_fired_sync, stream_id)
+        return await self._run(self._get_proactive_last_fired_sync, stream_id)
 
     async def upsert_proactive_last_fired(self, stream_id: str, last_fired_at: float) -> None:
-        await asyncio.to_thread(self._upsert_proactive_last_fired_sync, stream_id, last_fired_at)
+        await self._run(self._upsert_proactive_last_fired_sync, stream_id, last_fired_at)
 
 
 # --------------------------------------------------------------------------- #

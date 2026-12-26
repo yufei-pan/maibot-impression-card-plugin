@@ -1926,6 +1926,46 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
     print("ok: a refresh without an answer changes nothing")
 
 
+def test_the_card_database_is_used_by_one_thread_at_a_time() -> None:
+    """两处同时读同一个连接，会读成空的或别人的那一行；刷新把空的当成没有档案，就写回一张空卡。"""
+    import tempfile
+    import time
+
+    store = affinity.AffinityStore(Path(tempfile.mkdtemp(prefix="ic-store-")) / "a.db")
+    inside, most = 0, 0
+
+    def slowly(func):
+        def call(*args):
+            nonlocal inside, most
+            inside += 1
+            most = max(most, inside)
+            time.sleep(0.01)
+            inside -= 1
+            return func(*args)
+
+        return call
+
+    for name in [name for name in dir(store) if name.endswith("_sync")]:
+        setattr(store, name, slowly(getattr(store, name)))
+
+    async def run() -> None:
+        record = affinity.AffinityRecord(person_id="p1", description="记着")
+        await store.upsert(record)
+        found = await asyncio.gather(
+            *(store.get("p1") for _ in range(8)),
+            store.identities(),
+            store.upsert(record),
+            store.upsert_proactive_last_fired("s1", 1.0),
+            store.get_proactive_last_fired("s1"),
+        )
+        assert [row.description for row in found[:8]] == ["记着"] * 8
+
+    asyncio.run(run())
+    store.close()
+    assert most == 1, f"{most} 处同时在用"
+    print("ok: the card database is used by one thread at a time")
+
+
 def test_a_refresh_keeps_a_long_note() -> None:
     """笔记长于卡面上限时，刷新只重算分数、不换掉它；不长的、没开持久化的照旧重写。"""
     host = _FakeHost(people=[_person("10001", "小明")])
@@ -2699,6 +2739,7 @@ def main() -> None:
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
+    test_the_card_database_is_used_by_one_thread_at_a_time()
     test_a_refresh_keeps_a_long_note()
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
