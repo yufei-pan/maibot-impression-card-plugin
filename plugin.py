@@ -28,6 +28,7 @@ import shutil
 import sqlite3
 import tomllib
 from base64 import b64decode, b64encode
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -2618,9 +2619,11 @@ class AffinityPlugin(MaiBotPlugin):
         # PersonInfo 的 person_name 停在建档时，现在的别名在 Individual；1.4.0 及以前没有这张表，person_name 就是现在的
         individuals = await self._read_table("Individual") if any(row.get("individual_id") for row in rows) else []
         aliases = {row["individual_id"]: str(row.get("display_name") or "").strip() for row in individuals}
+        accounts = Counter(str(row.get("individual_id") or row["person_id"]) for row in rows)
         people: dict[str, PersonRef] = {}
         for row in rows:
             person_id = str(row["person_id"])
+            individual_id = str(row.get("individual_id") or person_id)
             platform = str(row.get("platform") or "qq")
             user_id = str(row.get("user_id") or "")
             registered_name = str(row.get("person_name") or "").strip()
@@ -2628,8 +2631,9 @@ class AffinityPlugin(MaiBotPlugin):
             alias = aliases.get(row.get("individual_id")) or registered_name
             fact_name = alias or first_nickname  # 宿主写人物事实时用的就是这个
             nickname = nicknames.get((platform, user_id), first_nickname)
-            if nickname != first_nickname and alias == first_nickname:
-                alias = ""  # 宿主建档时拿昵称当别名；没有人另外起过，它就跟那个昵称一起旧了
+            if nickname != first_nickname and alias == first_nickname and accounts[individual_id] == 1:
+                # 宿主建档时拿昵称当别名；没有人另外起过，它就跟那个昵称一起旧了。合并过的几个账号共用别名，不跟其中一个走
+                alias = ""
             people[person_id] = PersonRef(
                 person_id=person_id,
                 platform=platform,
@@ -2638,7 +2642,7 @@ class AffinityPlugin(MaiBotPlugin):
                 person_name=alias,
                 fact_name=fact_name,
                 remembered_names=[registered_name, first_nickname],
-                individual_id=str(row.get("individual_id") or person_id),
+                individual_id=individual_id,
                 registered=True,
                 group_cardnames=_parse_group_cardnames(row.get("group_cardname")),
                 group_cardname_entries=_parse_group_cardname_entries(row.get("group_cardname")),

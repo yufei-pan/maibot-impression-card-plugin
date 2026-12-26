@@ -1906,6 +1906,10 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     bot = _person(_FakeHost.bot_account, "小机")
     host = _FakeHost(people=[bot, *people], messages=[(_FakeHost.bot_account, "麦麦", "我在"), ("10002", "麦麦", "我也是麦麦")])
     assert _scored(host, "麦麦")[0] == "10002"
+    # 合并过的两个账号共用的别名，不跟着其中一个账号的昵称变旧：按它找 ta，分不清要改哪个账号
+    merged = [_person("10001", "小明"), {**_person("10002", "阿强"), "individual_id": "ind-10001"}]
+    user_id, answer = _scored(_FakeHost(people=merged, messages=[first]), "小明")
+    assert user_id == "" and "不止一个" in answer, (user_id, answer)
     print("ok: a nickname belongs to who carries it now")
 
 
