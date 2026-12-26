@@ -2670,7 +2670,10 @@ class AffinityPlugin(MaiBotPlugin):
             ref.recent = True
             ref.user_nickname, card, group = used[0]
             ref.names_now += filter(None, (ref.user_nickname, card))
-            ref.remembered_names += [name for older in used[1:] for name in older[:2] if name]
+            # 上面滤掉了的不从更早的消息里再加回来：提示词会把它说成长期记忆里的 ta
+            ref.remembered_names += [
+                name for older in used[1:] for name in older[:2] if name and name not in ref.fact_names
+            ]
             # 最新一条没带群名片，就是现在没有：取消了名片，宿主不会记下来
             others = [entry for entry in ref.group_cardname_entries if entry[0] != group]
             ref.group_cardname_entries = [(group, card), *others] if card else others

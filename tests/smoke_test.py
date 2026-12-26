@@ -2213,6 +2213,20 @@ def test_only_names_memories_are_written_under_are_explained_as_ta() -> None:
     explained = [line.removeprefix(old_name) for line in host.prompts[0].splitlines() if line.startswith(old_name)]
     assert explained == ["小明", "阿明", "旧名"], explained
     assert "老王" not in host.prompts[0] and "平台昵称：明明" in host.prompts[0]
+
+    # 叫过一阵别人的昵称，卡片正好存着它：那个名字下的记忆是那个人的，更早的消息里有它也不说成是 ta
+    people = [_person("10001", "老王"), _person("10002", "阿强")]
+    messages = [("10001", "阿强", "早", None), ("10001", "老王", "改回来了", None)]
+    host = _FakeHost(people=people, messages=messages, reply='{"total": 6}')
+    inst = _plugin_on(host)
+
+    async def refresh() -> None:
+        card = affinity.AffinityRecord(person_id="pid-10001", platform="qq", user_id="10001", display_name="阿强")
+        await inst._store.upsert(card)
+        await inst._refresh_record(await inst._person_from_user("qq", "10001", "s1"), "s1")
+
+    asyncio.run(refresh())
+    assert "以前的称呼" not in host.prompts[0], host.prompts[0]
     print("ok: only names memories are written under are explained as ta")
 
 
