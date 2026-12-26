@@ -582,15 +582,20 @@ def parse_nudge_payload(
     max_abs_delta: float,
     labels: Mapping[str, str] = {},
 ) -> tuple[dict[str, float], Optional[str]]:
-    """取出模型给的增量和简介。labels 是 {显示名: key}：模型常把「活跃」当成 key 写。"""
+    """取出模型给的增量和简介。
+
+    labels 是 {显示名: key}：模型常把「活跃」当成 key 写，或照提示词写成「vitality（活跃）」。本来就是 key 的照 key 认。
+    """
     if not isinstance(parsed, Mapping):
         return {}, None
     raw_deltas = parsed.get("deltas")
+    forms = {**labels, **{f"{key}（{label}）": key for label, key in labels.items()}}
     deltas: dict[str, float] = {}
     if isinstance(raw_deltas, Mapping):
         for key, value in raw_deltas.items():
             name = str(key).strip()
-            name = labels.get(name, name)
+            if name not in allowed_keys:
+                name = forms.get(name, name)
             if name not in allowed_keys:
                 continue
             num = _finite_number(value)

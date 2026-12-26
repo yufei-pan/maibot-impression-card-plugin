@@ -2502,11 +2502,12 @@ def test_a_nudge_answer_promises_no_result() -> None:
 
 
 def test_a_nudge_takes_a_trait_by_its_label() -> None:
-    """模型常把「活跃」当成 key 写，以前这样的增量悄悄丢了；提示词里每一项也写明 key。"""
+    """模型常把「活跃」当成 key 写，以前这样的增量悄悄丢了；提示词里每一项也写明 key，照着写成「key（显示名）」也算。"""
     import json
 
-    first = affinity.DEFAULT_DIMENSIONS[0]
-    reply = json.dumps({"deltas": {first["label"]: 0.5, "好感度": 0.25, "没有这一项": 3}}, ensure_ascii=False)
+    first, second = affinity.DEFAULT_DIMENSIONS[:2]
+    both = f"{second['key']}（{second['label']}）"
+    reply = json.dumps({"deltas": {first["label"]: 0.5, both: 0.75, "好感度": 0.25, "没有这一项": 3}}, ensure_ascii=False)
     host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "早")], reply=reply)
     inst = _plugin_on(host)
 
@@ -2518,8 +2519,18 @@ def test_a_nudge_takes_a_trait_by_its_label() -> None:
 
     record = asyncio.run(run())
     assert record.scores[first["key"]] == inst._default_score + 0.5 and record.total == inst._default_score + 0.25
+    assert record.scores[second["key"]] == inst._default_score + 0.75
     assert f"{first['key']}（{first['label']}）: " in host.prompts[-1] and "total（" in host.prompts[-1]
     print("ok: a nudge takes a trait by its label")
+
+
+def test_a_key_beats_a_label_of_the_same_name() -> None:
+    """某一项的显示名和另一项的 key 一样时（维度是用户可配的），写的是 key 就按 key 认。"""
+    deltas, _ = affinity.parse_nudge_payload(
+        {"deltas": {"b": 1}}, allowed_keys=frozenset({"a", "b"}), max_abs_delta=0, labels={"b": "a", "乙": "b"}
+    )
+    assert deltas == {"b": 1}, deltas
+    print("ok: a key beats a label of the same name")
 
 
 def test_the_reminder_uses_the_nickname_of_the_message() -> None:
@@ -2657,6 +2668,7 @@ def main() -> None:
     test_only_names_that_can_point_at_the_person_are_searched()
     test_a_nudge_answer_promises_no_result()
     test_a_nudge_takes_a_trait_by_its_label()
+    test_a_key_beats_a_label_of_the_same_name()
     test_the_reminder_uses_the_nickname_of_the_message()
     test_a_command_answers_when_the_person_table_cannot_be_read()
     test_manifest_matches_the_release()
