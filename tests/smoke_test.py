@@ -2029,6 +2029,14 @@ def test_a_silent_member_keeps_their_name() -> None:
         # 同一个人的另一个账号不是别人
         if len(now) == 1:
             assert scored("小明", {**thief, "individual_id": "ind-10001"}, then, *chat, *now) == "pid-10002"
+    # 在 10001 之前别人也用过这个名字（后来改了），冒充的人换上它，宿主就记着这个名字是冒充者的：
+    # 10001 卡片上存的照样算，不会因此漏看 ta
+    earlier = (("10004", "小明", "早", None), ("10004", "老张", "改名了", None))
+    for thief, now in (
+        (_person("10002", "阿强", cards={"g1": "小明"}), worn),
+        (_person("10002", "小明"), ("10002", "小明", "在", None)),
+    ):
+        assert scored("小李", thief, *earlier, then, *chat, now) == "", thief
     print("ok: a silent member keeps their name")
 
 

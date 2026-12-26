@@ -1926,6 +1926,8 @@ class PersonRef:
     names_now: list[str] = field(default_factory=list)
     # 记着的称呼，可能旧了：宿主人物表里的、档案里存的、更早的消息里的
     remembered_names: list[str] = field(default_factory=list)
+    # 麦麦记事用的和档案里存的称呼，没滤掉宿主记作别人的：按名字找人时这些照样算
+    fact_names: list[str] = field(default_factory=list)
     individual_id: str = ""  # 宿主里合并过的几个账号共用一个
     registered: bool = False  # 宿主的人物表里有 ta；只打过命令的人没有
     recent: bool = False  # 最近在这个聊天里发过消息
@@ -2636,6 +2638,7 @@ class AffinityPlugin(MaiBotPlugin):
                 user_nickname=nickname,
                 person_name="" if (individual_id, alias) in copied else alias,
                 remembered_names=[*names, registered_name],
+                fact_names=[alias, nickname, registered_name],
                 individual_id=individual_id,
                 registered=True,
                 group_cardname_entries=cards,
@@ -2645,8 +2648,9 @@ class AffinityPlugin(MaiBotPlugin):
                 person_id, PersonRef(person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id)
             )
             ref.remembered_names.append(stored_name.strip())
+            ref.fact_names.append(stored_name.strip())
         for ref in people.values():
-            # 只有建档时的别名或档案里存的名字这样说、宿主却记着是别人的，不认给 ta：写在这个名字下的记忆是那个人的
+            # 只有建档时的别名或档案里存的名字这样说、宿主却记着是别人的，记忆和提示词不认给 ta：写在这个名字下的记忆是那个人的
             ref.remembered_names = [
                 name
                 for name in ref.remembered_names
@@ -2811,7 +2815,7 @@ class AffinityPlugin(MaiBotPlugin):
         def called(names_of: Callable[[PersonRef], list[str]]) -> list[PersonRef]:
             return [ref for ref in people.values() if any(_names_equal(name, own) for own in names_of(ref))]
 
-        remembered = called(lambda ref: [*ref.remembered_names, ref.user_id, ref.person_id])
+        remembered = called(lambda ref: [*ref.remembered_names, *ref.fact_names, ref.user_id, ref.person_id])
         matches = called(lambda ref: ref.names_now) or remembered
         # 谁都能换上别人的名字，所以只找到一个人时，还要看最近没在这里发言的人里有没有还叫它的
         silent = len(matches) == 1 and await self._was_last_called(
