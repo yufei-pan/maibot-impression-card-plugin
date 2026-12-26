@@ -14,7 +14,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 A look-alike spelling is the same name
 - Changed: a `target` that is a name is compared without regard to case, full or half width, spaces and
-  symbols, and the exact spelling no longer beats another one. `Kes` and `kes` now ask who is meant.
+  symbols, and the exact spelling no longer beats another one. `Tom` and `tom` now ask who is meant.
 - Why we had to change: a member could take another member's scores by taking the name in a slightly
   different spelling (another case, brackets, full width, one more sign). The model that names people
   often wrote the newcomer's spelling when it meant the other one.
