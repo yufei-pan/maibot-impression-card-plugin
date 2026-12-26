@@ -1634,6 +1634,33 @@ def test_a_card_is_sent_only_when_the_host_took_it() -> None:
     print("ok: a card counts as sent only when the host took it")
 
 
+def test_a_refresh_is_told_when_only_the_card_failed() -> None:
+    """分数已经刷新、发卡却报错或没送到：回答要说印象已刷新；没有刷新时不这么说。"""
+
+    async def down(*_args: object) -> object:
+        raise TimeoutError("down")
+
+    async def run(raises: bool) -> None:
+        host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 8}', accepts=raises)
+        host.png = _card_png()
+        if raises:
+            host.ctx.send.image = down
+        inst = _plugin_on(host)
+        inst._refresh_admin_only = False
+        why = "出错" if raises else "没有发出去"
+        tool = await inst.send_impression_card(target="10001", refresh_first=True, stream_id="s1")
+        result = await inst.cmd_refresh(platform="qq", user_id="10001", stream_id="s1")
+        assert result[0] is False and (await inst._store.get("pid-10001")).total == 8
+        for text in (tool["content"], result[1], host.sent[-1][1]):
+            assert text.startswith("印象已刷新，但") and why in text, text
+        plain = (await inst.send_impression_card(target="10001", stream_id="s1"))["content"]
+        assert why in plain and "已刷新" not in plain, plain
+
+    asyncio.run(run(raises=True))
+    asyncio.run(run(raises=False))
+    print("ok: a refresh is told when only the card failed")
+
+
 def test_tools_say_that_a_group_needs_a_target() -> None:
     """群聊里宿主不告诉工具是谁在说话，「省略=当前发言者」只在私聊成立。"""
     inst = _plugin_on(_FakeHost(people=[_person("10001", "小明")]))
@@ -2155,6 +2182,7 @@ def main() -> None:
     test_only_finite_numbers_enter_a_record()
     test_only_the_card_text_leaves_with_a_card()
     test_a_card_is_sent_only_when_the_host_took_it()
+    test_a_refresh_is_told_when_only_the_card_failed()
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()

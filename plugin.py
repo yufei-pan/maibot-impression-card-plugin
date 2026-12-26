@@ -486,6 +486,7 @@ _SCORE_GUIDANCE_FOR_TOOLS = _score_guidance_text()
 # 群聊里宿主不告诉工具是谁在说话（user_id 为空），只有私聊能从会话得知对方是谁。
 _TARGET_PARAM_DESCRIPTION = "对象：QQ 号(user_id)、昵称、别名或群名片；群聊里必须写明，只有私聊可省略（=对方）"
 _CARD_NOT_SENT = "印象卡片没有发出去：宿主没能把它送到聊天里。"
+_REFRESHED_BUT = "印象已刷新，但"  # 刷新成了以后发卡没成：分数已经是新的，要说出来
 
 
 def _not_refreshed_text(name: str) -> str:
@@ -3375,17 +3376,20 @@ class AffinityPlugin(MaiBotPlugin):
         stream_id = _resolve_stream_id(kwargs)
         if not stream_id:
             return {"content": "缺少 stream_id，无法在当前聊天发送卡片。"}
+        refreshed = ""
         try:
-            if refresh_first and await self._refresh_record(ref, stream_id) is None:
-                return {"content": _not_refreshed_text(ref.display_name) + "卡片也没有发；要发原来的卡片，别带 refresh_first。"}
+            if refresh_first:
+                if await self._refresh_record(ref, stream_id) is None:
+                    return {"content": _not_refreshed_text(ref.display_name) + "卡片也没有发；要发原来的卡片，别带 refresh_first。"}
+                refreshed = _REFRESHED_BUT
             card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n=radar_top_n or None
             )
             if card_error:
-                return {"content": f"印象已刷新，但{card_error}" if refresh_first else card_error}
+                return {"content": refreshed + card_error}
         except Exception as exc:
             self.ctx.logger.error("send_impression_card 失败: %s", exc, exc_info=True)
-            return {"content": "发送印象卡片时出错了……"}
+            return {"content": refreshed + "发送印象卡片时出错了……"}
         action = "已刷新并发送" if refresh_first else "已发送"
         return {"content": f"{action} {ref.display_name} 的印象卡片。"}
 
@@ -3542,6 +3546,7 @@ class AffinityPlugin(MaiBotPlugin):
                 await self.ctx.send.text(perm_error, stream_id)
             return False, perm_error, 2
         query_kwargs, radar_top_n_spec = self._card_kwargs_with_radar_top_n(kwargs)
+        failure = "刷新印象时出错了……"
         try:
             ref, error = await self._resolve_query_target(query_kwargs)
             if error or ref is None:
@@ -3553,18 +3558,20 @@ class AffinityPlugin(MaiBotPlugin):
                 if stream_id:
                     await self.ctx.send.text(text, stream_id)
                 return False, text, 2
+            failure = _REFRESHED_BUT + "发送印象卡片时出错了……"
             card_error = await self._generate_and_send_card(
                 ref, stream_id, radar_top_n_spec=radar_top_n_spec
             )
             if card_error:
+                text = _REFRESHED_BUT + card_error
                 if stream_id:
-                    await self.ctx.send.text(card_error, stream_id)
-                return False, card_error, 2
+                    await self.ctx.send.text(text, stream_id)
+                return False, text, 2
         except Exception as exc:
             self.ctx.logger.error("刷新印象卡片失败: %s", exc, exc_info=True)
             if stream_id:
-                await self.ctx.send.text("刷新印象时出错了……", stream_id)
-            return False, "刷新失败", 2
+                await self.ctx.send.text(failure, stream_id)
+            return False, failure, 2
         return True, "已刷新并发送", 2
 
     async def _resolve_query_target(self, kwargs: dict[str, Any]) -> tuple[Optional[PersonRef], str]:
