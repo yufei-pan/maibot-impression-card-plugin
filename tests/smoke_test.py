@@ -2140,6 +2140,28 @@ def test_a_given_alias_outlives_a_new_nickname() -> None:
     print("ok: a given alias outlives a new nickname")
 
 
+def test_only_names_memories_are_written_under_are_explained_as_ta() -> None:
+    """提示词里「长期记忆里这个名字指的就是 ta」只说麦麦记事用的和卡片上存的称呼：
+    戴着玩过的旧群名片、更早消息里的昵称也这么说的话，别人的记忆会算到 ta 头上。"""
+    people = [_person("10001", "小明", name="阿明", cards={"g1": "老王"})]
+    messages = [("10001", "强子", "早", None), ("10001", "明明", "又改名了", None)]
+    host = _FakeHost(people=people, messages=messages, reply='{"total": 6}')
+    host.aliases["pid-10001"] = "明哥"
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        card = affinity.AffinityRecord(person_id="pid-10001", platform="qq", user_id="10001", display_name="旧名")
+        await inst._store.upsert(card)
+        await inst._refresh_record(await inst._person_from_user("qq", "10001", "s1"), "s1")
+
+    asyncio.run(run())
+    old_name = "- 以前的称呼（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）："
+    explained = [line.removeprefix(old_name) for line in host.prompts[0].splitlines() if line.startswith(old_name)]
+    assert explained == ["小明", "阿明", "旧名"], explained
+    assert "老王" not in host.prompts[0] and "平台昵称：明明" in host.prompts[0]
+    print("ok: only names memories are written under are explained as ta")
+
+
 def test_unreadable_messages_stop_only_what_goes_by_name() -> None:
     """读不到最近的消息就不知道现在谁叫什么：按名字找的不改也不猜；自己、@ 和账号不靠名字，照常。"""
     people = [_person("10001", "小明"), _person("10002", "阿强")]
@@ -2405,6 +2427,7 @@ def main() -> None:
     test_a_look_alike_name_is_the_same_name()
     test_who_wrote_here_is_known_by_what_their_messages_show()
     test_a_given_alias_outlives_a_new_nickname()
+    test_only_names_memories_are_written_under_are_explained_as_ta()
     test_unreadable_messages_stop_only_what_goes_by_name()
     test_somebody_the_host_does_not_know_keeps_a_card()
     test_other_people_are_known_by_their_names_of_now()

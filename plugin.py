@@ -419,7 +419,9 @@ def _collect_person_identity_items(ref: PersonRef) -> list[tuple[str, str]]:
         label = f"群名片（群 {group_id}）" if group_id else "群名片"
         add_name(label, card)
     for name in ref.remembered_names:
-        add_name("以前的称呼（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）", name)
+        # 旧群名片、更早消息里的昵称不这么说：戴着玩过的名字说成是 ta，别人的记忆就算到 ta 头上了
+        if name in ref.fact_names:
+            add_name("以前的称呼（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）", name)
     person_id = str(ref.person_id or "").strip()
     if person_id and person_id != user_id:
         items.append(("内部人物 ID", person_id))
