@@ -622,17 +622,7 @@ def test_nudge_max_abs_delta_and_long_note_guard() -> None:
         {"deltas": {"total": 9.0}}, allowed_keys=allowed, max_abs_delta=0.0
     )
     assert deltas0["total"] == 9.0
-    short = "短"
     long = "x" * 300
-    assert affinity.should_keep_note(
-        persistent_impression=True, description=long, size_limit=256
-    ) is True
-    assert affinity.should_keep_note(
-        persistent_impression=True, description=short, size_limit=256
-    ) is False
-    assert affinity.should_keep_note(
-        persistent_impression=False, description=long, size_limit=256
-    ) is False
     rec = affinity.AffinityRecord(person_id="p", total=1.0, scores={}, description=long)
     rec2, _, note_changed = affinity.apply_nudge_to_record(
         rec, {"total": 1.0}, "会被忽略", ignore_description=True, default_score=5.0
@@ -726,11 +716,11 @@ def test_nudge_impression_returns_before_llm() -> None:
 
 
 def test_llm_components_declare_rpc_headroom() -> None:
-    """会等 LLM 的工具/命令向 Host 声明 llm_rpc_timeout_ms + 10s，而不是默认 60s。"""
+    """会等 LLM 的工具/命令向 Host 声明 llm_rpc_timeout_ms 的两倍（评分、精简卡面）+ 10s，而不是默认 60s。"""
     inst = affinity.create_plugin()
     inst.set_plugin_config(inst.build_default_config())
     by_name = {c["name"]: c for c in inst.get_components()}
-    expected = affinity.DEFAULT_LLM_RPC_TIMEOUT_MS + affinity.COMPONENT_RPC_HEADROOM_MS
+    expected = 2 * affinity.DEFAULT_LLM_RPC_TIMEOUT_MS + affinity.COMPONENT_RPC_HEADROOM_MS
     for name in affinity.LLM_BOUND_COMPONENTS:
         assert by_name[name]["metadata"]["timeout_ms"] == expected, name
     assert by_name["adjust_score"]["metadata"].get("timeout_ms", 0) == 0
@@ -740,9 +730,9 @@ def test_llm_components_declare_rpc_headroom() -> None:
     cfg["general"]["llm_rpc_timeout_ms"] = 45_000
     inst.set_plugin_config(cfg)
     by_name = {c["name"]: c for c in inst.get_components()}
-    assert by_name["refresh_impression"]["metadata"]["timeout_ms"] == 55_000
-    assert by_name["impression_refresh"]["metadata"]["timeout_ms"] == 55_000
-    print("ok: llm-bound components use llm timeout plus 10s")
+    assert by_name["refresh_impression"]["metadata"]["timeout_ms"] == 100_000
+    assert by_name["impression_refresh"]["metadata"]["timeout_ms"] == 100_000
+    print("ok: llm-bound components use twice the llm timeout plus 10s")
 
 
 def test_nudge_impression_tool_declared() -> None:
@@ -1926,6 +1916,40 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
     print("ok: a refresh without an answer changes nothing")
 
 
+def test_a_text_the_model_wrote_too_long_is_not_a_long_note() -> None:
+    """评分的模型把简介写过了卡面上限：后台精简到上限以内，下次刷新照旧重写；人一点点记下来的不动。"""
+    import json
+
+    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "在")])
+    inst = _plugin_on(host)
+    over = "写" * (affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT + 1)
+
+    async def note_after(call, reply: dict[str, object]) -> str:
+        def answer() -> str:
+            return "精简过的" if len(host.prompts) > before + 1 else json.dumps(reply, ensure_ascii=False)
+
+        async def next_answer() -> None:
+            host.reply = answer()
+
+        before, host.on_llm = len(host.prompts), next_answer
+        await call()
+        await asyncio.gather(*inst._pending)
+        return (await inst._store.get("pid-10001")).description
+
+    async def run() -> None:
+        ref = await inst._person_from_user("qq", "10001", "s1")
+        assert await note_after(lambda: inst._load_or_create(ref, "s1"), {"total": 5, "description": over}) == "精简过的"
+        assert await note_after(lambda: inst._refresh_record(ref, "s1"), {"total": 6, "description": over}) == "精简过的"
+        assert await note_after(lambda: inst._nudge_record(ref, "s1"), {"deltas": {}, "description": over}) == "精简过的"
+
+        collected = "\n".join(["精简过的", over])
+        assert await note_after(lambda: inst.append_impression(over, target="10001"), {}) == collected
+        assert await note_after(lambda: inst._refresh_record(ref, "s1"), {"total": 7, "description": over}) == collected
+
+    asyncio.run(run())
+    print("ok: a text the model wrote too long is not a long note")
+
+
 def test_the_card_database_is_used_by_one_thread_at_a_time() -> None:
     """两处同时读同一个连接，会读成空的或别人的那一行；刷新把空的当成没有档案，就写回一张空卡。"""
     import tempfile
@@ -1985,14 +2009,14 @@ def test_a_refresh_keeps_a_long_note() -> None:
         both = '{"total": 8, "description": "重写的"}'
         text, total, note = await refreshed(long, both)
         assert "已刷新" in text and (total, note) == (8, long)
-        assert long in host.prompts[-1] and "description 留空" in host.prompts[-1]
+        assert long in host.prompts[-1] and "description 填空字符串" in host.prompts[-1]
 
         # 只给了简介，等于什么都没给：照实说没有刷新
         text, total, note = await refreshed(long, '{"description": "重写的"}')
         assert "没有刷新" in text and (total, note) == (5, long)
 
         assert (await refreshed(short, both))[1:] == (8, "重写的")
-        assert "description 留空" not in host.prompts[-1]
+        assert "description 填空字符串" not in host.prompts[-1]
 
         inst.config.description.persistent_impression = False
         assert (await refreshed(long, both))[1:] == (8, "重写的")
@@ -2739,6 +2763,7 @@ def main() -> None:
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
+    test_a_text_the_model_wrote_too_long_is_not_a_long_note()
     test_the_card_database_is_used_by_one_thread_at_a_time()
     test_a_refresh_keeps_a_long_note()
     test_the_alias_in_use_is_the_current_one()

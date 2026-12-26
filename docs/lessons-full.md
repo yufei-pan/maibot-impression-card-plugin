@@ -49,9 +49,10 @@ entries go last, in the same commit as the change:
 ## 2026-12-26 A recount keeps what was collected
 - Changed: a refresh leaves a note longer than `size_limit` as it is and only works out the scores again.
   An answer that holds nothing but a new note then counts as no answer.
-- Why we had to change: a refresh replaced the whole note with a new one of at most 256 characters. The
+- Why we had to change: a refresh replaced the whole note with a new, short one. The
   bot can start a refresh by itself, so one call could end a note collected over months.
-- Original design was wrong because: refresh is older than the long note. When notes were allowed to grow,
-  the small update learned to leave long ones alone, but the refresh did not.
+- Original design was wrong because: refresh is as old as the plugin, when a note was only as long as the
+  card shows. Notes were then allowed to grow, and the refresh stayed as it was. The small update, two
+  months younger, does leave long ones alone.
 - Lesson: an action that works something out again replaces only what it can work out again; text that
   grew bit by bit is changed only by an action that says so.

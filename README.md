@@ -77,6 +77,7 @@
   - 库中可累积长文（在 `impression_note_size_limit` 内）；`append_impression` / `rewrite_impression` 逻辑相同。
   - 生成卡片时若超出 `size_limit`，**临时**用 LLM 精简卡面显示，**不改数据库**。
   - 长于 `size_limit` 的笔记，刷新和微调都**只改分数、不换掉它**；不想要了，就让麦麦改写（`rewrite_impression`）。不超过的，刷新时照旧重写。
+  - 建档、刷新或微调时模型自己写过了 `size_limit` 的，后台精简到上限以内，不当成长笔记留着。
   - 超出 `impression_note_size_limit` 时，后台 LLM 精简并**写回数据库**（与 append / rewrite 无关）。精简期间笔记又被改过，或模型没能压到上限以内，就保留原文，等下次写入再试。
   - 建档、刷新或微调期间（模型要想几十秒）工具又改了分数或笔记，保留改过的；微调的增量加在当时的分数上。
 - **关闭 `persistent_impression`**：忽略 `impression_note_size_limit`，沿用旧行为——以 `size_limit` 为唯一上限，超出后在写入时后台精简入库；卡面读库，还超长时（精简没成功）临时精简或截断。
@@ -115,7 +116,7 @@
 
 ## 关于「从记忆系统调取信息」
 
-新用户（库里没有）或刷新时，麦麦会结合以下来源生成各维度分值与简介：
+新用户（库里没有）或刷新时，麦麦会结合以下来源生成各维度分值与简介（长笔记保留原文，只重算分值）：
 
 1. **`PersonInfo.memory_points`**（若仍有数据）
 2. Host 能力 **`knowledge.search`**（底层 A_Memorix）：用 ta 的昵称、别名、群名片和账号检索，**只采用点名说到 ta 的条目**
@@ -173,7 +174,7 @@
 所有可调项见 `config.default.toml`。除 `[[dimensions]]` 外的字段**留空 / 注释掉即用内置默认**；
 插件升级调整默认时，留空字段会自动跟随新值。
 
-LLM 调用（冷启动 / 刷新印象 / 查询微调 / 简介精简）的 `cap.call` RPC 超时由 `[general] llm_rpc_timeout_ms` 控制，默认 **120000**（120 秒）。查询微调与冷启动共用该超时，没有单独的 timeout 配置项。会在返回前等待这次 LLM 的工具和命令（`refresh_impression`、`get_impression_detail`、`send_impression_card`、`/卡片`、`/刷新印象`）向 Host 声明的调用上限是 `llm_rpc_timeout_ms + 10000`。`nudge_impression` 立即返回，不占这个上限。改 `llm_rpc_timeout_ms` 后需要重载插件，Host 才会用新的调用上限。
+LLM 调用（冷启动 / 刷新印象 / 查询微调 / 简介精简）的 `cap.call` RPC 超时由 `[general] llm_rpc_timeout_ms` 控制，默认 **120000**（120 秒）。查询微调与冷启动共用该超时，没有单独的 timeout 配置项。会在返回前等待 LLM 的工具和命令（`refresh_impression`、`get_impression_detail`、`send_impression_card`、`/卡片`、`/刷新印象`）向 Host 声明的调用上限是 `llm_rpc_timeout_ms × 2 + 10000`：先评分，再为卡面精简长笔记，最多要连着等两次。`nudge_impression` 立即返回，不占这个上限。改 `llm_rpc_timeout_ms` 后需要重载插件，Host 才会用新的调用上限。
 
 `[proactive]` 控制定期提醒：`interval_hours`（默认 6）是每个聊天流的提醒间隔；`poll_seconds`（默认 300）是扫描间隔；只对间隔内有过消息的活跃聊天触发；默认意图少说话。`enabled = false` 关闭扫描循环。
 
