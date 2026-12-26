@@ -1910,6 +1910,9 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     merged = [_person("10001", "小明"), {**_person("10002", "阿强"), "individual_id": "ind-10001"}]
     user_id, answer = _scored(_FakeHost(people=merged, messages=[first]), "小明")
     assert user_id == "" and "不止一个" in answer, (user_id, answer)
+    # 只打过命令、没有卡片的人不在名单上，ta 现在叫小明也算数：旧昵称不再认给原来的人
+    user_id, answer = scored("小明", first, ("10009", "小明", "/卡片"))
+    assert user_id == "" and "找不到" in answer, (user_id, answer)
     print("ok: a nickname belongs to who carries it now")
 
 

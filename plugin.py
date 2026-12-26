@@ -2664,6 +2664,10 @@ class AffinityPlugin(MaiBotPlugin):
         for ref in people.values():
             for name in ref.current_names():
                 bearers.setdefault(name.casefold(), set()).add(ref.individual_id)
+        listed = {(ref.platform, ref.user_id) for ref in people.values()}
+        for account, name in nicknames.items():
+            if account not in listed:  # 只打过命令、没有卡片的人现在叫这个名字：谁记着它都不算数了
+                bearers.setdefault(name.casefold(), set())
 
         for ref in people.values():
             ref.remembered_names = [
