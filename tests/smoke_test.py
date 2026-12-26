@@ -1917,37 +1917,54 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
 
 
 def test_a_text_the_model_wrote_too_long_is_not_a_long_note() -> None:
-    """评分的模型把简介写过了卡面上限：后台精简到上限以内，下次刷新照旧重写；人一点点记下来的不动。"""
+    """建档和刷新时，模型把简介写过了卡面上限：压到上限以内再存，精简不成就截断，下次刷新照旧重写。"""
     import json
 
-    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "在")])
+    host = _FakeHost(people=[_person("10001", "小明")])
     inst = _plugin_on(host)
-    over = "写" * (affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT + 1)
+    limit = affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT
+    profile = json.dumps({"total": 6, "description": "写" * (limit + 1)}, ensure_ascii=False)
 
-    async def note_after(call, reply: dict[str, object]) -> str:
-        def answer() -> str:
-            return "精简过的" if len(host.prompts) > before + 1 else json.dumps(reply, ensure_ascii=False)
+    async def note_after(evaluate, condensed: str | None) -> str:
+        asked = len(host.prompts)
 
         async def next_answer() -> None:
-            host.reply = answer()
+            host.reply = profile if len(host.prompts) == asked + 1 else condensed
 
-        before, host.on_llm = len(host.prompts), next_answer
-        await call()
+        host.on_llm = next_answer
+        await evaluate(await inst._person_from_user("qq", "10001", "s1"), "s1")
         await asyncio.gather(*inst._pending)
         return (await inst._store.get("pid-10001")).description
 
     async def run() -> None:
-        ref = await inst._person_from_user("qq", "10001", "s1")
-        assert await note_after(lambda: inst._load_or_create(ref, "s1"), {"total": 5, "description": over}) == "精简过的"
-        assert await note_after(lambda: inst._refresh_record(ref, "s1"), {"total": 6, "description": over}) == "精简过的"
-        assert await note_after(lambda: inst._nudge_record(ref, "s1"), {"deltas": {}, "description": over}) == "精简过的"
-
-        collected = "\n".join(["精简过的", over])
-        assert await note_after(lambda: inst.append_impression(over, target="10001"), {}) == collected
-        assert await note_after(lambda: inst._refresh_record(ref, "s1"), {"total": 7, "description": over}) == collected
+        assert await note_after(inst._load_or_create, "精简过的") == "精简过的"
+        cut = await note_after(inst._refresh_record, None)
+        assert len(cut) == limit and cut.endswith("写…"), "精简失败时存下了超限的整段，以后刷新再也不重写"
+        assert await note_after(inst._refresh_record, "又精简过的") == "又精简过的"
 
     asyncio.run(run())
     print("ok: a text the model wrote too long is not a long note")
+
+
+def test_a_card_deleted_during_a_refresh_is_made_anew() -> None:
+    """模型评分时有人把这一行删了（照已知限制里的办法清旧内容）：写这次的评估，不是一张空卡。"""
+    host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 8, "scores": {"joy": 7}, "description": "新的"}')
+    inst = _plugin_on(host)
+
+    async def deleted() -> None:
+        connection = inst._store._connect()
+        connection.execute("DELETE FROM affinity")
+        connection.commit()
+
+    async def run() -> None:
+        await inst.rewrite_impression("旧的", target="10001")
+        host.on_llm = deleted
+        await inst.refresh_impression(target="10001", stream_id="s1")
+        record = await inst._store.get("pid-10001")
+        assert (record.total, record.scores["joy"], record.description) == (8, 7, "新的")
+
+    asyncio.run(run())
+    print("ok: a card deleted during a refresh is made anew")
 
 
 def test_the_card_database_is_used_by_one_thread_at_a_time() -> None:
@@ -2546,6 +2563,8 @@ def test_other_people_are_known_by_their_names_of_now() -> None:
 
 def test_the_prompts_forbid_making_things_up() -> None:
     """建档和刷新都要说清没依据的事不编；带着旧笔记刷新时，里面别人的事不能留。"""
+    import json
+
     host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 6, "description": "旧笔记"}')
     inst = _plugin_on(host)
 
@@ -2556,6 +2575,10 @@ def test_the_prompts_forbid_making_things_up() -> None:
 
     asyncio.run(run())
     cold, refresh = host.prompts
+    # 给模型看的回答格式，照着抄就得是读得出的 JSON
+    for prompt in (cold, affinity.DEFAULT_LIGHT_REFRESH_PROMPT_TEMPLATE):
+        sample = next(line for line in prompt.splitlines() if line.startswith('{"'))
+        assert json.loads(sample.replace("数字", "0")), sample
     assert all("没有依据的事不要编" in prompt and "还不熟" in prompt for prompt in (cold, refresh))
     assert "只保留确实在说 ta 的内容" in refresh.split("既有简介", 1)[1] and "既有简介" not in cold
     print("ok: the prompts forbid making things up")
@@ -2764,6 +2787,7 @@ def main() -> None:
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
     test_a_text_the_model_wrote_too_long_is_not_a_long_note()
+    test_a_card_deleted_during_a_refresh_is_made_anew()
     test_the_card_database_is_used_by_one_thread_at_a_time()
     test_a_refresh_keeps_a_long_note()
     test_the_alias_in_use_is_the_current_one()

@@ -216,7 +216,7 @@ DEFAULT_COLD_START_PROMPT_TEMPLATE = """你是印象卡片模块，是名为「{
 {refresh_guidance}{existing_block}
 简介里没有依据的事不要编：不了解 ta 就直说还不熟（语气可以照样俏皮）。
 请只输出一个 JSON 对象（不要输出任何额外文字、解释或代码块标记；简介里要引用时用「」，不用英文双引号），格式如下：
-{{"total": 数字, "scores": {{{scores_keys_doc}}}, "description": "用你的口吻写的人物简介，{size_limit}字以内"}}"""
+{"total": 数字, "scores": {{scores_keys_doc}}, "description": "用你的口吻写的人物简介，{size_limit}字以内"}"""
 
 DEFAULT_REFRESH_GUIDANCE = """【刷新评估】这是一次全面重算，不是微调旧分。请优先依据「印象记忆」与「最近聊天记录」重新判断你对 ta 的真实感受；下方旧档案仅供参考，各项分数与简介都可以明显上升或下降，不要惯性膨胀，也不要死守先入为主的旧印象。"""
 
@@ -243,7 +243,7 @@ DEFAULT_LIGHT_REFRESH_PROMPT_TEMPLATE = """你是印象卡片模块，是名为�
 {recent_chat}
 
 请只输出一个 JSON 对象（不要额外文字或代码块标记；笔记里要引用时用「」，不用英文双引号）：
-{{"deltas": {{"total": 数字, "维度key": 数字}}, "description": "可选；省略或空字符串表示保留原笔记。若要改笔记，请在原文基础上微调，不要另起炉灶。{size_limit}字以内"}}
+{"deltas": {"total": 数字, "维度key": 数字}, "description": "可选；省略或空字符串表示保留原笔记。若要改笔记，请在原文基础上微调，不要另起炉灶。{size_limit}字以内"}
 deltas 里只放需要改的 key（含 total）。"""
 
 # 从 A_Memorix（经 knowledge.search）拉取长期记忆时的默认上限。
@@ -1518,7 +1518,7 @@ def _hoist_dimensions_for_toml(config: Mapping[str, Any]) -> dict[str, Any]:
 # 生效配置解析（None / 空 = 跟随代码默认）
 # --------------------------------------------------------------------------- #
 def component_rpc_timeout_ms(llm_rpc_timeout_ms: int) -> int:
-    """Host 调用本插件组件时的等待上限：先评分、再为卡面精简长笔记，要连着等两次模型，再加 10 秒。"""
+    """Host 调用本插件组件时的等待上限：按评分一次、为卡面精简一次长笔记来算，再加 10 秒。"""
     return 2 * int(llm_rpc_timeout_ms) + COMPONENT_RPC_HEADROOM_MS
 
 
@@ -3156,19 +3156,12 @@ class AffinityPlugin(MaiBotPlugin):
                 msg += " 已超限，后台自动精简中。"
         return {"content": msg}
 
-    def _maybe_schedule_storage_compact(
-        self, person_id: str, name: str, text: str, *, by_model: bool = False
-    ) -> None:
-        """笔记超了就在后台精简。
-
-        ``by_model``：整段是评分的模型刚写的。它写过了卡面上限，就精简到上限以内；
-        留着的话会当成积累下来的长笔记，以后刷新再也不重写。
-        """
+    def _maybe_schedule_storage_compact(self, person_id: str, name: str, text: str) -> None:
         desc_cfg = self.config.description
         persistent = _ebool(desc_cfg.persistent_impression, DEFAULT_PERSISTENT_IMPRESSION)
         size_limit = _eint(desc_cfg.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1)
         note_limit = _eint(desc_cfg.impression_note_size_limit, DEFAULT_IMPRESSION_NOTE_SIZE_LIMIT, minimum=1)
-        if persistent and not by_model:
+        if persistent:
             if _text_byte_len(text) > note_limit:
                 self._schedule(self._safe_compact_description(person_id, name, note_limit, "bytes"))
         elif len(text) > size_limit:
@@ -3283,15 +3276,18 @@ class AffinityPlugin(MaiBotPlugin):
             await self._store.upsert(record)
 
     async def _description_for_card(self, ref: PersonRef, record: AffinityRecord) -> str:
-        desc_cfg = self.config.description
-        size_limit = _eint(desc_cfg.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1)
         text = record.description.strip()
         if not text:
             return "（这个人还很神秘，暂无印象。）"
+        return await self._fit_card(ref.display_name, text)
+
+    async def _fit_card(self, name: str, text: str) -> str:
+        """把一段简介压到卡面上限以内：先让模型精简，压不到就截断。"""
+        size_limit = _eint(self.config.description.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1)
         if len(text) <= size_limit:
             return text
         try:
-            text = await self._compact_description_text(ref.display_name, text, size_limit, "chars")
+            text = await self._compact_description_text(name, text, size_limit, "chars")
         except Exception as exc:
             self.ctx.logger.warning("卡面简介精简失败: %s", exc)
         return _truncate_text(text, size_limit, "chars")
@@ -3672,9 +3668,13 @@ class AffinityPlugin(MaiBotPlugin):
         profile = await self._ask_for_profile(ref, stream_id, existing=existing)
         if profile is None:
             return None
+        # 模型自己写过了卡面上限的，先压到上限以内再写：不然会当成积累下来的长笔记，以后刷新再也不重写
+        description = await self._fit_card(ref.display_name, str(profile.get("description") or "").strip())
         before = existing or self._new_record(ref)
         async with self._store.lock:
-            record = await self._store.get(ref.person_id) or self._new_record(ref)
+            record = await self._store.get(ref.person_id)
+            if record is None:  # 还没有，或者期间被删掉了：整份用这次的评估
+                record = before = self._new_record(ref)
             self._sync_identity(record, ref)
             if record.total == before.total:
                 record.total = _coerce_float(profile.get("total"), record.total)
@@ -3686,14 +3686,11 @@ class AffinityPlugin(MaiBotPlugin):
                 if score == self._get_score(before, dim.key):
                     score = _coerce_float(scores.get(dim.key), score)
                 record.scores[dim.key] = score
-            description = str(profile.get("description") or "").strip()
             if description and record.description == before.description:
                 record.description = description
             record.updated_at = _now()
             await self._store.upsert(record)
-        self._maybe_schedule_storage_compact(
-            ref.person_id, ref.display_name, record.description, by_model=record.description == description
-        )
+        self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
         return record
 
     async def _nudge_record_in_background(self, ref: PersonRef, stream_id: str) -> None:
@@ -3840,9 +3837,7 @@ class AffinityPlugin(MaiBotPlugin):
                 if applied or note_changed:
                     await self._store.upsert(record)
             if note_changed:
-                self._maybe_schedule_storage_compact(
-                    ref.person_id, ref.display_name, record.description, by_model=True
-                )
+                self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
             return NudgeOutcome(record=record, applied=applied, note_changed=note_changed, error="")
 
     def _keeps_note(self, record: AffinityRecord) -> bool:
@@ -3913,7 +3908,10 @@ class AffinityPlugin(MaiBotPlugin):
         )
         keeps_note = existing is not None and self._keeps_note(existing)
         if keeps_note:
-            prompt += "\n\n这次只重新打分：既有简介会原样保留，description 填空字符串，不要写简介。"
+            prompt += (
+                "\n\n这次只重新打分：既有简介会原样保留，里面可能混有别人的事，打分时只参考确实在说 ta 的内容；"
+                "description 填空字符串，不要写简介。"
+            )
 
         try:
             result = await self._llm_generate(
