@@ -45,3 +45,13 @@ entries go last, in the same commit as the change:
   takes every hint as a way to finish the task.
 - Lesson: when a look-up cannot tell who is meant, say only what leads to the right person (ask in the
   chat, the account number); other things to try get tried, and one of them can be somebody else.
+
+## 2026-12-26 A recount keeps what was collected
+- Changed: a refresh leaves a note longer than `size_limit` as it is and only works out the scores again.
+  An answer that holds nothing but a new note then counts as no answer.
+- Why we had to change: a refresh replaced the whole note with a new one of at most 256 characters. The
+  bot can start a refresh by itself, so one call could end a note collected over months.
+- Original design was wrong because: refresh is older than the long note. When notes were allowed to grow,
+  the small update learned to leave long ones alone, but the refresh did not.
+- Lesson: an action that works something out again replaces only what it can work out again; text that
+  grew bit by bit is changed only by an action that says so.

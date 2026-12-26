@@ -624,13 +624,13 @@ def test_nudge_max_abs_delta_and_long_note_guard() -> None:
     assert deltas0["total"] == 9.0
     short = "短"
     long = "x" * 300
-    assert affinity.should_ignore_nudge_description(
+    assert affinity.should_keep_note(
         persistent_impression=True, description=long, size_limit=256
     ) is True
-    assert affinity.should_ignore_nudge_description(
+    assert affinity.should_keep_note(
         persistent_impression=True, description=short, size_limit=256
     ) is False
-    assert affinity.should_ignore_nudge_description(
+    assert affinity.should_keep_note(
         persistent_impression=False, description=long, size_limit=256
     ) is False
     rec = affinity.AffinityRecord(person_id="p", total=1.0, scores={}, description=long)
@@ -1926,6 +1926,41 @@ def test_a_refresh_without_an_answer_changes_nothing() -> None:
     print("ok: a refresh without an answer changes nothing")
 
 
+def test_a_refresh_keeps_a_long_note() -> None:
+    """笔记长于卡面上限时，刷新只重算分数、不换掉它；不长的、没开持久化的照旧重写。"""
+    host = _FakeHost(people=[_person("10001", "小明")])
+    inst = _plugin_on(host)
+    limit = affinity.DEFAULT_DESCRIPTION_SIZE_LIMIT
+    long, short = "记" * (limit + 1), "记" * limit
+
+    async def refreshed(note: str, reply: str) -> tuple[str, float, str]:
+        record = affinity.AffinityRecord(person_id="pid-10001", platform="qq", user_id="10001", total=5, description=note)
+        await inst._store.upsert(record)
+        host.reply = reply
+        answer = await inst.refresh_impression(target="10001", stream_id="s1")
+        record = await inst._store.get("pid-10001")
+        return answer["content"], record.total, record.description
+
+    async def run() -> None:
+        both = '{"total": 8, "description": "重写的"}'
+        text, total, note = await refreshed(long, both)
+        assert "已刷新" in text and (total, note) == (8, long)
+        assert long in host.prompts[-1] and "description 留空" in host.prompts[-1]
+
+        # 只给了简介，等于什么都没给：照实说没有刷新
+        text, total, note = await refreshed(long, '{"description": "重写的"}')
+        assert "没有刷新" in text and (total, note) == (5, long)
+
+        assert (await refreshed(short, both))[1:] == (8, "重写的")
+        assert "description 留空" not in host.prompts[-1]
+
+        inst.config.description.persistent_impression = False
+        assert (await refreshed(long, both))[1:] == (8, "重写的")
+
+    asyncio.run(run())
+    print("ok: a refresh keeps a long note")
+
+
 def test_the_alias_in_use_is_the_current_one() -> None:
     """别名改过以后：回答、检索、筛选用现在的别名；改名前写下的记忆照样认得。"""
     host = _FakeHost(
@@ -2593,7 +2628,7 @@ def test_manifest_matches_the_release() -> None:
 
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     changelog = (PLUGIN_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert re.findall(r"^## \[(\d[\d.]*)\]", changelog, re.M)[0] == manifest["version"] == "0.4.2"
+    assert re.findall(r"^## \[(\d[\d.]*)\]", changelog, re.M)[0] == manifest["version"] == "0.4.3"
     assert manifest["host_application"]["max_version"] == "1.5.99"
     assert manifest["sdk"]["max_version"] == "2.24.99"
     print("ok: manifest matches the release")
@@ -2664,6 +2699,7 @@ def main() -> None:
     test_tools_say_that_a_group_needs_a_target()
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
+    test_a_refresh_keeps_a_long_note()
     test_the_alias_in_use_is_the_current_one()
     test_digits_are_an_account_only_when_somebody_has_it()
     test_a_name_of_now_beats_a_remembered_one()

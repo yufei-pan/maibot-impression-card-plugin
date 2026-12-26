@@ -98,7 +98,7 @@ config_version = "0.3.0"
 # size_limit = 256
 # 印象笔记存储字节上限（UTF-8）；persistent_impression 开启时超出后强制 LLM 精简并写回数据库。
 # impression_note_size_limit = 81920
-# 持久化印象笔记：库中可累积长文；发卡时若超 size_limit 则 LLM 精简卡面显示而不改库。关闭时忽略 impression_note_size_limit，仅用 size_limit。
+# 持久化印象笔记：库中可累积长文；发卡时若超 size_limit 则 LLM 精简卡面显示而不改库，刷新和微调也只改分数、不换掉它。关闭时忽略 impression_note_size_limit，仅用 size_limit。
 # persistent_impression = true
 # 精简简介使用的 LLM：Host 任务名（utils/planner/replyer）或 [[models]] 里的具体模型名。
 # compact_model = "planner"

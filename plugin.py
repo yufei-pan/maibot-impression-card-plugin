@@ -567,9 +567,10 @@ def should_light_nudge_on_card(*, enabled: bool, has_record: bool) -> bool:
     return bool(enabled) and bool(has_record)
 
 
-def should_ignore_nudge_description(
+def should_keep_note(
     *, persistent_impression: bool, description: str, size_limit: int
 ) -> bool:
+    """笔记长于卡面上限：那是一点点积累下来的，刷新和微调只改分数，不换掉它。"""
     if not persistent_impression:
         return False
     return len(description) > int(size_limit)
@@ -1275,7 +1276,7 @@ class DescriptionSectionConfig(PluginConfigBase):
         json_schema_extra={"placeholder": "true"},
         description=(
             "持久化印象笔记：库中可累积长文（受 impression_note_size_limit 约束）；"
-            "发卡时若超 size_limit 则 LLM 精简卡面显示而不改库。"
+            "发卡时若超 size_limit 则 LLM 精简卡面显示而不改库，刷新和微调也只改分数、不换掉它。"
         ),
     )
     compact_model: str | None = Field(
@@ -3318,7 +3319,8 @@ class AffinityPlugin(MaiBotPlugin):
         description=(
             "小幅更新请优先用 nudge_impression；本工具是结合长期记忆的全面重算。"
             "结合 PersonInfo 印象记忆、最近聊天与既有数据，用你的口吻重新评估某个人的"
-            f"好感度各项分值与简介（既有数据会作为参考一并更新）。target 规则同 adjust_score。"
+            f"好感度各项分值与简介（既有数据会作为参考一并更新）。印象笔记长于卡面上限时保留原文、只重算分值，"
+            f"要改写笔记请用 rewrite_impression。target 规则同 adjust_score。"
             f"{_SCORE_GUIDANCE_FOR_TOOLS}"
         ),
         parameters=[
@@ -3583,7 +3585,7 @@ class AffinityPlugin(MaiBotPlugin):
     @Command(
         "impression_refresh",
         pattern=r"^/(?:刷新印象|refresh_impression)(?:\s+(?P<target>.+))?$",
-        description="刷新对某人的印象（重算各项分值与简介）。/刷新印象 或 /刷新印象 @某人；可加 雷达:N 指定雷达显示维度数。",
+        description="刷新对某人的印象（重算各项分值与简介；长笔记保留原文）。/刷新印象 或 /刷新印象 @某人；可加 雷达:N 指定雷达显示维度数。",
     )
     async def cmd_refresh(self, **kwargs: Any) -> tuple[bool, str, int]:
         stream_id = _resolve_stream_id(kwargs)
@@ -3737,12 +3739,7 @@ class AffinityPlugin(MaiBotPlugin):
             current_scores_block = "\n".join(score_lines)
 
             size_limit = _eint(self.config.description.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1)
-            persistent = _ebool(self.config.description.persistent_impression, DEFAULT_PERSISTENT_IMPRESSION)
-            ignore = should_ignore_nudge_description(
-                persistent_impression=persistent,
-                description=existing.description,
-                size_limit=size_limit,
-            )
+            ignore = self._keeps_note(existing)
             if ignore:
                 note_policy = (
                     "【笔记策略】当前笔记长于卡面上限，这是持久印象期刊。"
@@ -3840,10 +3837,21 @@ class AffinityPlugin(MaiBotPlugin):
                 self._maybe_schedule_storage_compact(ref.person_id, ref.display_name, record.description)
             return NudgeOutcome(record=record, applied=applied, note_changed=note_changed, error="")
 
+    def _keeps_note(self, record: AffinityRecord) -> bool:
+        cfg = self.config.description
+        return should_keep_note(
+            persistent_impression=_ebool(cfg.persistent_impression, DEFAULT_PERSISTENT_IMPRESSION),
+            description=record.description,
+            size_limit=_eint(cfg.size_limit, DEFAULT_DESCRIPTION_SIZE_LIMIT, minimum=1),
+        )
+
     async def _ask_for_profile(
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
     ) -> Optional[dict[str, Any]]:
-        """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。"""
+        """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。
+
+        要保留的长笔记不收新简介，只给了简介也就等于什么都没给。
+        """
         await self._load_memory_for_generation(ref)
         cold = self.config.cold_start
         task_name = _estr(cold.model, DEFAULT_COLD_START_MODEL)
@@ -3910,6 +3918,8 @@ class AffinityPlugin(MaiBotPlugin):
             result = {"success": False}
 
         parsed = _extract_json_object(result.get("response", "")) if result.get("success") else None
+        if parsed is not None and existing is not None and self._keeps_note(existing):
+            parsed.pop("description", None)
         if parsed is None or not self._answers_anything(parsed):
             self.ctx.logger.info(
                 "%s未拿到可用的结果，%s person_id=%s",
@@ -3948,7 +3958,13 @@ class AffinityPlugin(MaiBotPlugin):
             lines.append(f"- {dim.label}：{_fmt_num(existing.scores.get(dim.key, self._default_score))}")
         if existing.description:
             lines.append(f"- 既有简介：{existing.description}")
-            lines.append("（既有简介里可能混有别人的事，只保留确实在说 ta 的内容。）")
+            if self._keeps_note(existing):
+                lines.append(
+                    "（既有简介是积累下来的长笔记，会原样保留：这次只重新打分，description 留空。"
+                    "里面可能混有别人的事，打分时只参考确实在说 ta 的内容。）"
+                )
+            else:
+                lines.append("（既有简介里可能混有别人的事，只保留确实在说 ta 的内容。）")
         return "\n".join(lines) + "\n"
 
     async def _recent_chat_text(self, ref: PersonRef, stream_id: str, *, hours: int, limit: int) -> str:
