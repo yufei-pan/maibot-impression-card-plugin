@@ -2852,7 +2852,8 @@ class AffinityPlugin(MaiBotPlugin):
             first = [*await one("id", user_nickname=name), *await one("id", user_cardname=name)]
             silent = (suspects | {row["user_id"] for row in first}) - known - {bot}
             last = [row for user_id in silent for row in await one("-id", user_id=user_id)]
-            return any(_names_equal(name, own) for row in last for own in (row["user_nickname"], row["user_cardname"]))
+            seen_as = ("user_id", "user_nickname", "user_cardname")  # 账号也算：「10009」可能说的就是 ta
+            return any(_names_equal(name, row[column]) for row in last for column in seen_as)
         except Exception as exc:
             self.ctx.logger.warning("读不到以前的消息，不知道还有没有人叫「%s」 stream=%s: %s", name, stream_id, exc)
             return True

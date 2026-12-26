@@ -2037,6 +2037,12 @@ def test_a_silent_member_keeps_their_name() -> None:
         (_person("10002", "小明"), ("10002", "小明", "在", None)),
     ):
         assert scored("小李", thief, *earlier, then, *chat, now) == "", thief
+    # 只打过命令、有卡片的人很久没说话，有人把 ta 的账号当昵称：「10009」可能说的是 ta
+    said = [("10009", "小周", "/卡片"), *chat, ("10002", "10009", "在")]
+    inst = _plugin_on(_FakeHost(people=[_person("10002", "阿强")], messages=said))
+    asyncio.run(inst._store.upsert(affinity.AffinityRecord(person_id="qq_10009", platform="qq", user_id="10009")))
+    answer = asyncio.run(inst.set_score(value=9, target="10009", group_id="g1", stream_id="s1"))["content"]
+    assert "不止一个" in answer and inst._store._get_sync("pid-10002") is None, answer
     print("ok: a silent member keeps their name")
 
 
