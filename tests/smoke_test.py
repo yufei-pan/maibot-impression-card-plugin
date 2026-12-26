@@ -1209,16 +1209,16 @@ class _FakeHost:
         if self.messages is None:
             return {"success": False, "error": "down"}
         assert not filter_mai or limit == affinity.DEFAULT_RECENT_MESSAGES_LIMIT
-        rows = [row for row in self.messages if not (filter_mai and row[0] == self.bot_account)]
+        rows = [row for row in self.messages if not (filter_mai and row[0] == self.bot_account)][-limit:]
         return [
             {
-                "timestamp": end_time,
+                "timestamp": str(float(end_time) - len(rows) + index),  # 宿主按从旧到新给，越靠后越新
                 "platform": "qq",
                 "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname, "user_cardname": f"名片{user_id}"}},
                 "is_command": text.startswith("/"),
                 "is_notify": text.startswith("[通知]"),
             }
-            for user_id, nickname, text in rows[-limit:]
+            for index, (user_id, nickname, text) in enumerate(rows)
         ]
 
     async def _build_readable(self, messages=None, *, chat_id, start_time, end_time, limit):
@@ -1936,6 +1936,8 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     # 别人在别的群里的名片叫小明，在这个群不算：旧昵称还找得到 ta
     carded = [people[0], _person("10002", "阿强", cards={"g2": "小明"})]
     assert _scored(_FakeHost(people=carded, messages=[first]), "小明")[0] == "10001"
+    old = [{k: v for k, v in p.items() if k != "individual_id"} for p in people]  # 1.4.0 及以前的宿主
+    assert _scored(_FakeHost(people=old, messages=(first, second)), "小明")[0] == "10002"
     print("ok: a nickname belongs to who carries it now")
 
 
@@ -1980,6 +1982,7 @@ def test_a_given_alias_outlives_a_new_nickname() -> None:
     # 现在叫小明的是 10002：麦麦记 ta 的事仍用阿强，拿不到 10001 的
     prompt = seen(*both, who="10002")[1]
     assert "阿强爱吃辣" in prompt and "小明怕黑" not in prompt
+    assert "麦麦记事时用的名字" not in seen(*both, alias="明哥")[1], "另起过别名的，记事用的是别名"
     print("ok: a given alias outlives a new nickname")
 
 
@@ -2133,7 +2136,8 @@ def test_the_reminder_uses_the_nickname_of_the_message() -> None:
     """定期提醒里叫人用 ta 消息里的昵称：卡片上存的名字可能是改名前的，现在是别人的。"""
     from types import SimpleNamespace
 
-    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "老王", "早")])
+    messages = [("10001", "老王", "早"), ("10001", "小明", "[通知] 小明戳了戳麦麦")]  # 通知里是旧昵称
+    host = _FakeHost(people=[_person("10001", "小明")], messages=messages)
 
     async def trigger(**_kwargs: object) -> None:
         return None

@@ -420,7 +420,7 @@ def _collect_person_identity_items(ref: PersonRef) -> list[tuple[str, str]]:
     for name in ref.remembered_names:
         add_name("以前的称呼", name)
     # 到这里还没列出来的，是现在有别人叫这个名字了：只说它是记事的叫法，免得模型把聊天里的那个人当成 ta
-    add_name("麦麦记事时用的名字（长期记忆和旧笔记里这样叫 ta；现在叫这个名字的可能是别人）", ref.fact_name)
+    add_name("麦麦记事时用的名字（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）", ref.fact_name)
     person_id = str(ref.person_id or "").strip()
     if person_id and person_id != user_id:
         items.append(("内部人物 ID", person_id))
@@ -2013,7 +2013,8 @@ def extract_speakers_newest_first(
     rows: list[tuple[float, SpeakerStub]] = []
     bot = str(bot_user_id or "").strip()
     for item in messages:
-        if not isinstance(item, Mapping):
+        # 通知不算发言：有的适配器给通知填缓存着、再不更新的旧昵称
+        if not isinstance(item, Mapping) or item.get("is_notify"):
             continue
         platform, user_id, nickname, cardname = _message_user(item)
         if not user_id or user_id == bot:
