@@ -1910,22 +1910,23 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
 
 
 def test_a_given_alias_outlives_a_new_nickname() -> None:
-    """主人另外起过的别名不随昵称变；卡面、档案和记忆检索用的是同一份现在的昵称。"""
-    memories = ["老王买了一台相机", "小明怕黑", "明哥周末去爬山", "隔壁老王在学小提琴"]
+    """主人另外起过的别名不随昵称变。卡面和档案用现在的昵称；长期记忆仍按麦麦记事时用的别名找，它不随昵称变。"""
+    # 宿主不认人，什么都返回。麦麦记 10001 的事一直用「小明」（另起过别名的用别名），记 10002 的用「阿强」
+    memories = ["老王买了一台相机", "小明怕黑", "明哥周末去爬山", "阿强爱吃辣"]
     people = [_person("10001", "小明"), _person("10002", "阿强")]
     messages = [("10001", "老王", "早")]
 
-    def seen(*messages: tuple[str, str, str], alias: str = "") -> tuple[str, str, str]:
-        """刷新 10001 之后的 (档案文字, 提示词, 卡面)。"""
+    def seen(*messages: tuple[str, str, str], alias: str = "", who: str = "10001") -> tuple[str, str, str]:
+        """刷新 who 之后的 (档案文字, 提示词, 卡面)。"""
         host = _FakeHost(people=people, memories=memories, messages=messages, reply='{"total": 6}')
         if alias:
             host.aliases["pid-10001"] = alias
         inst = _plugin_on(host)
 
         async def run() -> tuple[str, str, str]:
-            detail = (await inst.refresh_impression(target="10001", group_id="g1", stream_id="s1"))["content"]
-            ref = await inst._person_from_user("qq", "10001", "s1")
-            card = await inst._build_card_html(ref, await inst._store.get("pid-10001"), "", "")
+            detail = (await inst.refresh_impression(target=who, group_id="g1", stream_id="s1"))["content"]
+            ref = await inst._person_from_user("qq", who, "s1")
+            card = await inst._build_card_html(ref, await inst._store.get(f"pid-{who}"), "", "")
             return detail, host.prompts[0], card
 
         return asyncio.run(run())
@@ -1933,18 +1934,22 @@ def test_a_given_alias_outlives_a_new_nickname() -> None:
     detail, prompt, card = seen(*messages, alias="明哥")
     assert "明哥 的好感度档案" in detail and "QQ 昵称：老王" in detail and "别名：明哥" in detail, detail
     assert "老王" in card and "「明哥」" in card and "小明" not in card
-    assert all(line in prompt for line in memories), "新昵称、旧昵称、别名写下的记忆都用得上"
+    assert "明哥周末去爬山" in prompt and "小明怕黑" in prompt, "别名和第一次的昵称写下的记忆都用得上"
+    assert "老王买了一台相机" not in prompt, "麦麦记事不用现在的昵称"
     # 没人起过别名：宿主照抄的那个跟旧昵称一起旧了，不再当别名显示
     detail, prompt, card = seen(*messages)
     assert "老王 的好感度档案" in detail and "小明" not in detail and "小明" not in card
-    assert "老王买了一台相机" in prompt and "小明怕黑" in prompt
-    assert "以前的称呼：小明" in prompt and "隔壁老王在学小提琴" in prompt
-    # 小明现在是别人的昵称：说小明的记忆不再算到 ta 头上
-    prompt = seen(*messages, ("10002", "小明", "早"))[1]
-    assert "老王买了一台相机" in prompt and "小明怕黑" not in prompt and "称呼：小明" not in prompt
-    # 别人现在的昵称含着 ta 的，说的是那个人
-    prompt = seen(*messages, ("10002", "隔壁老王", "早"))[1]
-    assert "老王买了一台相机" in prompt and "隔壁老王在学小提琴" not in prompt
+    assert "小明怕黑" in prompt and "以前的称呼：小明" in prompt
+    assert "麦麦记事时用的名字" not in prompt, "身份信息里已经列了"
+    # 小明现在是别人的昵称：麦麦记 10001 的事仍用小明，那些还是 ta 的；提示词只说这是记事时的叫法
+    both = (*messages, ("10002", "小明", "早上好"))
+    prompt = seen(*both)[1]
+    assert "小明怕黑" in prompt and "以前的称呼：小明" not in prompt and "阿强爱吃辣" not in prompt
+    line = next((line for line in prompt.splitlines() if "麦麦记事时用的名字" in line), "")
+    assert line.endswith("：小明") and "可能是别人" in line, line
+    # 现在叫小明的是 10002：麦麦记 ta 的事仍用阿强，拿不到 10001 的
+    prompt = seen(*both, who="10002")[1]
+    assert "阿强爱吃辣" in prompt and "小明怕黑" not in prompt
     print("ok: a given alias outlives a new nickname")
 
 

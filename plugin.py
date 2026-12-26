@@ -418,6 +418,8 @@ def _collect_person_identity_items(ref: PersonRef) -> list[tuple[str, str]]:
         add_name(label, card)
     for name in ref.remembered_names:
         add_name("以前的称呼", name)
+    # 到这里还没列出来的，是现在有别人叫这个名字了：只说它是记事的叫法，免得模型把聊天里的那个人当成 ta
+    add_name("麦麦记事时用的名字（长期记忆和旧笔记里这样叫 ta；现在叫这个名字的可能是别人）", ref.fact_name)
     person_id = str(ref.person_id or "").strip()
     if person_id and person_id != user_id:
         items.append(("内部人物 ID", person_id))
@@ -1920,6 +1922,7 @@ class PersonRef:
     user_id: str
     user_nickname: str = ""
     person_name: str = ""  # 麦麦现在给 ta 起的别名
+    fact_name: str = ""  # 麦麦记事时用的名字：长期记忆按它写，昵称换了（上面清空了）也不变
     # 记着的旧称呼：建档时的别名和昵称、档案里存的名字。现在归了别人的不在里面（见 _known_people）
     remembered_names: list[str] = field(default_factory=list)
     individual_id: str = ""  # 宿主里合并过的几个账号共用一个
@@ -2623,6 +2626,7 @@ class AffinityPlugin(MaiBotPlugin):
             registered_name = str(row.get("person_name") or "").strip()
             first_nickname = str(row.get("user_nickname") or "").strip()
             alias = aliases.get(row.get("individual_id")) or registered_name
+            fact_name = alias or first_nickname  # 宿主写人物事实时用的就是这个
             nickname = nicknames.get((platform, user_id), first_nickname)
             if nickname != first_nickname and alias == first_nickname:
                 alias = ""  # 宿主建档时拿昵称当别名；没有人另外起过，它就跟那个昵称一起旧了
@@ -2632,6 +2636,7 @@ class AffinityPlugin(MaiBotPlugin):
                 user_id=user_id,
                 user_nickname=nickname,
                 person_name=alias,
+                fact_name=fact_name,
                 remembered_names=[registered_name, first_nickname],
                 individual_id=str(row.get("individual_id") or person_id),
                 registered=True,
@@ -2670,7 +2675,7 @@ class AffinityPlugin(MaiBotPlugin):
             raise RuntimeError(f"读取宿主的 {model_name} 表失败")
         return [row for row in rows if isinstance(row, Mapping)]
 
-    async def _load_memory_for_generation(self, ref: PersonRef, stream_id: str) -> None:
+    async def _load_memory_for_generation(self, ref: PersonRef) -> None:
         """冷启动 / 刷新前加载长期记忆（含 knowledge.search）；仅发卡不调用。"""
         db_raw: Any = None
         info = await self.ctx.db.get(
@@ -2680,9 +2685,9 @@ class AffinityPlugin(MaiBotPlugin):
         )
         if isinstance(info, Mapping):
             db_raw = info.get("memory_points")
-        ref.memory_points = await self._load_memory_points(ref, db_raw, stream_id)
+        ref.memory_points = await self._load_memory_points(ref, db_raw)
 
-    async def _load_memory_points(self, ref: PersonRef, db_raw: Any, stream_id: str) -> list[str]:
+    async def _load_memory_points(self, ref: PersonRef, db_raw: Any) -> list[str]:
         """从 PersonInfo 与 A_Memorix（经 knowledge.search）加载长期记忆，供冷启动 / 刷新 LLM 提示词使用。"""
         cold = self.config.cold_start
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
@@ -2694,7 +2699,7 @@ class AffinityPlugin(MaiBotPlugin):
                     legacy_points = _parse_memory_points(value)
             except Exception as exc:
                 self.ctx.logger.debug("person.get_value(memory_points) 失败 person_id=%s: %s", ref.person_id, exc)
-        memorix_points = await self._memory_points_from_memorix_search(ref, stream_id)
+        memorix_points = await self._memory_points_from_memorix_search(ref)
         points = _merge_memory_points(legacy_points, memorix_points, max_items=max_items)
         if not points:
             self.ctx.logger.info(
@@ -2735,17 +2740,18 @@ class AffinityPlugin(MaiBotPlugin):
             return []
         return _memory_points_from_knowledge_content(content)
 
-    async def _memory_points_from_memorix_search(self, ref: PersonRef, stream_id: str) -> list[str]:
+    async def _memory_points_from_memorix_search(self, ref: PersonRef) -> list[str]:
         """按 ta 的称呼和账号检索长期记忆（knowledge.search，底层 A_Memorix），只留点名说到 ta 的。
 
         宿主返回的只有正文，不写是谁的；1.4 的宿主在没有一条属于 ta 时，还会把所有人的都给出来。
+        称呼只按人物表取，不看现在的昵称：麦麦记事一直用它留着的别名，昵称换了也不变。
         串行调用 search/aggregate，避免 A_Memorix 在并行 + episode/hybrid 路径下刷 SQLite 报错。
         """
         cold = self.config.cold_start
         per_limit = _eint(cold.memory_search_limit, DEFAULT_MEMORY_SEARCH_LIMIT, minimum=1)
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
-        names = _identifying_names(ref)
-        people = await self._known_people(await self._recent_nicknames(stream_id))
+        people = await self._known_people(None)
+        names = _identifying_names(people.get(ref.person_id, ref))
         other_names = [
             name
             for other in people.values()
@@ -3794,7 +3800,7 @@ class AffinityPlugin(MaiBotPlugin):
         self, ref: PersonRef, stream_id: str, *, existing: Optional[AffinityRecord]
     ) -> Optional[dict[str, Any]]:
         """让模型给出 ``total`` / ``scores`` / ``description``；一样都没拿到时返回 None。"""
-        await self._load_memory_for_generation(ref, stream_id)
+        await self._load_memory_for_generation(ref)
         cold = self.config.cold_start
         task_name = _estr(cold.model, DEFAULT_COLD_START_MODEL)
         is_refresh = existing is not None
