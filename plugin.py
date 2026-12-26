@@ -4036,7 +4036,7 @@ class AffinityPlugin(MaiBotPlugin):
                 # 引用的原话直接接在正文开头（旧版宿主；麦麦自己发的引用回复，各版本都是），看着像这个人说的
                 whose = f"了{shown(*quoted)}的消息" if quoted[0] else ""
                 text = f"（引用回复{whose}，开头可能是被引用的原话，不是这个人说的）{text}"
-            # 一条消息只占一行：正文里能换行的话，谁都能假造一行别人说的话
+            # 换行并成空格，一条消息只占一行。同一行里仍能写得像别人说的话，这里挡不住
             lines.append(" ".join(f"[{when}] {shown(user_id, name)}说：{text}".split()))
         if namesakes:
             who = "、".join(f"「{name}」" for name in namesakes)
