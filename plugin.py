@@ -27,6 +27,7 @@ import time
 import shutil
 import sqlite3
 import tomllib
+import unicodedata
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -323,16 +324,17 @@ def _truncate_text(text: str, limit: int, limit_unit: str) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
+def _name_key(name: str) -> str:
+    """认人时比称呼用的样子：大小写、全角半角、空格和符号的差别都不算。只由符号组成的称呼照原样比。"""
+    text = str(name or "").strip()
+    plain = "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+    return plain or text
+
+
 def _names_equal(a: str, b: str) -> bool:
-    left = str(a or "").strip()
-    right = str(b or "").strip()
-    if not left or not right:
-        return False
-    if left == right:
-        return True
-    if left.isascii() and right.isascii():
-        return left.casefold() == right.casefold()
-    return False
+    """两个称呼指不指人时算同一个。谁都能换名字：差一点就算两个人的话，换个写法就顶掉了别人。"""
+    left = _name_key(a)
+    return bool(left) and left == _name_key(b)
 
 
 def _normalize_person_target(raw: str) -> str:
@@ -2807,8 +2809,7 @@ class AffinityPlugin(MaiBotPlugin):
             )
 
         def called(names_of: Callable[[PersonRef], list[str]]) -> list[PersonRef]:
-            alike = [ref for ref in people.values() if any(_names_equal(name, own) for own in names_of(ref))]
-            return [ref for ref in alike if name in names_of(ref)] or alike  # 一字不差的优先于忽略大小写的
+            return [ref for ref in people.values() if any(_names_equal(name, own) for own in names_of(ref))]
 
         remembered = called(lambda ref: [*ref.remembered_names, ref.user_id, ref.person_id])
         matches = called(lambda ref: ref.names_now) or remembered
@@ -2833,6 +2834,7 @@ class AffinityPlugin(MaiBotPlugin):
         """有没有人在这个聊天里的最后一条消息带着这个名字，不管多早。读不到时当作有：宁可多问一句，也不猜。
 
         看的是 suspects 里的账号，加上最早在这里叫这个名字的人；known 里的已经知道现在叫什么，不看，机器人自己也不看。
+        最早的那位只能按一字不差的写法查（宿主的表只能照原样比，逐条翻太贵）；别的写法靠 suspects。
         """
         bot = str(await self.ctx.config.get("bot.qq_account", "") or "").strip()
         chat = {"session_id": stream_id, "is_notify": False}

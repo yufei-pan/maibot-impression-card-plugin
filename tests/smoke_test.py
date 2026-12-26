@@ -1410,7 +1410,8 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
     async def run() -> None:
         # g1 里 10001 的名片是「小明」，g2 里 10002 的是「明哥」：两个人都叫小明，在哪个群都谁也不能选
         for target, group_id in (
-            ("小明", ""), ("小明", "g1"), ("小明", "g2"), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1"),
+            ("小明", ""), ("小明", "g1"), ("小明", "g2"), ("小明", "g3"), ("小红", ""), ("路人1", "g1"),
+            ("KES", "g1"), ("kes", ""),  # 只差大小写也是重名：不然换个写法就能顶掉别人
         ):
             user_id, answer = await changed(target, group_id)
             assert user_id == "", f"{target} 重名，却改了 {user_id}"
@@ -1419,7 +1420,6 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
         for target, group_id, expected in (
             ("小红", "g1", "10003"),  # 别的群里的名片在这个群不算称呼
             ("明哥", "", "10002"),
-            ("kes", "", "10006"),
             ("路人599", "g1", "20599"),
             ("pid-10003", "", "10003"),
             ("10001", "g2", "10001"),
@@ -2032,6 +2032,24 @@ def test_a_silent_member_keeps_their_name() -> None:
     print("ok: a silent member keeps their name")
 
 
+def test_a_look_alike_name_is_the_same_name() -> None:
+    """大小写、全角半角、空格和符号的差别都不算：换个写法顶不掉别人，两个人这样叫就问。"""
+    chat = [("10003", "小红", str(n)) for n in range(affinity.DEFAULT_RECENT_MESSAGES_LIMIT)]
+    for first, second in (("Kes", "kes"), ("夜", "「夜」"), ("kes", "ｋｅｓ"), ("小明", "小明✨"), ("Mr Kes", "mr.kes")):
+        people = [_person("10001", first), _person("10002", "阿强"), _person("10003", "小红")]
+        then, now = ("10001", first, "早", None), ("10002", second, "在", None)
+        for messages in ((then, now), (then, *chat, now)):  # 原主最近说过话，或者很久没说话
+            for target in (first, second):
+                user_id, answer = _scored(_FakeHost(people=people, messages=messages), target)
+                assert user_id == "" and "不止一个" in answer, (first, second, target, user_id, answer)
+    # 模型写名字常带引号，引号会先去掉：昵称本身带着的照样找得到
+    assert _scored(_FakeHost(people=[_person("10001", "『夜』")]), "『夜』")[0] == "10001"
+    # 只由符号组成的名字照原样比
+    signs = [_person("10001", "⭐"), _person("10002", "🌙")]
+    assert _scored(_FakeHost(people=signs), "⭐")[0] == "10001"
+    print("ok: a look-alike name is the same name")
+
+
 def test_who_wrote_here_is_known_by_what_their_messages_show() -> None:
     """最近在这里发过消息的人，现在叫什么看 ta 最新的一条；其余的人只有记着的称呼，没人现在叫它时才用。"""
     people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小明", cards={"g2": "小明"})]
@@ -2045,10 +2063,11 @@ def test_who_wrote_here_is_known_by_what_their_messages_show() -> None:
     # 这里的小明改了名，现在没人叫小明；第一次见到时叫小明的有两个，都可能早就不叫了
     user_id, answer = scored("小明", renamed)
     assert user_id == "" and "不止一个" in answer, (user_id, answer)
-    # 只差大小写的两个人都在说话：一字不差的那个就是
+    # 只差大小写的两个人都在说话：算同名，一字不差的也不胜出
     two = [("10001", "Kes", "早"), ("10002", "kes", "早")]
     kes = [_person("10001", "Kes"), _person("10002", "阿强")]
-    assert _scored(_FakeHost(people=kes, messages=two), "kes")[0] == "10002"
+    user_id, answer = _scored(_FakeHost(people=kes, messages=two), "kes")
+    assert user_id == "" and "不止一个" in answer, (user_id, answer)
     # 更早的消息里用过的名字也记着，有人现在叫它就不算了
     before = ("10002", "强强", "在")
     assert scored("强强", before, ("10002", "阿强", "在"))[0] == "10002"
@@ -2375,6 +2394,7 @@ def main() -> None:
     test_a_nickname_belongs_to_who_carries_it_now()
     test_a_group_card_does_not_win_over_a_nickname()
     test_a_silent_member_keeps_their_name()
+    test_a_look_alike_name_is_the_same_name()
     test_who_wrote_here_is_known_by_what_their_messages_show()
     test_a_given_alias_outlives_a_new_nickname()
     test_unreadable_messages_stop_only_what_goes_by_name()
