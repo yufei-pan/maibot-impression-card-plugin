@@ -2755,7 +2755,7 @@ class AffinityPlugin(MaiBotPlugin):
         """按 ta 的称呼和账号检索长期记忆（knowledge.search，底层 A_Memorix），只留点名说到 ta 的。
 
         宿主返回的只有正文，不写是谁的；1.4 的宿主在没有一条属于 ta 时，还会把所有人的都给出来。
-        称呼只按人物表取，不看现在的昵称：麦麦记事一直用它留着的别名，昵称换了也不变。
+        称呼取人物表的和卡片上存的名字，不看现在的昵称：麦麦记事一直用它留着的别名，昵称换了也不变。
         串行调用 search/aggregate，避免 A_Memorix 在并行 + episode/hybrid 路径下刷 SQLite 报错。
         """
         cold = self.config.cold_start
