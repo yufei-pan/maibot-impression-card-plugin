@@ -1463,8 +1463,8 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
         ):
             user_id, answer = await changed(target, group_id)
             assert user_id == "", f"{target} 重名，却改了 {user_id}"
-            assert "账号" in answer and "不止一个" in answer, answer
-            assert ("本群的群名片" in answer) == bool(group_id) and "引用" not in answer, answer
+            assert "不止一个" in answer and "问清楚" in answer and "QQ 号" in answer, answer
+            assert "不要换别的名字再试" in answer and "群名片" not in answer, "别的名字可能是另一个人的"
         for target, group_id, expected in (
             ("小红", "g1", "10003"),  # 别的群里的名片在这个群不算称呼
             ("明哥", "", "10002"),
@@ -1475,9 +1475,9 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
             assert (await changed(target, group_id))[0] == expected, target
 
         ref, error = await inst._resolve_query_target({"matched_groups": {"target": "小明"}, "user_id": "10003"})
-        assert ref is None and "账号" in error and "@" in error, error
+        assert ref is None and "QQ 号" in error and "@" in error, error
         ref, error = await inst._resolve_query_target({"matched_groups": {"target": "查无此人"}, "user_id": "10003"})
-        assert ref is None and "找不到" in error, error
+        assert ref is None and error == "找不到名为「查无此人」的人物。", error
 
     asyncio.run(run())
     print("ok: a shared name resolves to nobody")
@@ -2050,7 +2050,11 @@ def test_a_silent_member_keeps_their_name() -> None:
             await inst._store.upsert(affinity.AffinityRecord(*stored, total=1))
             answer = (await inst.set_score(value=9, target="小明", group_id="g1", stream_id="s1"))["content"]
             changed = [pid for pid, *_ in inst._store._identities_sync() if inst._store._get_sync(pid).total == 9]
-            assert bool(changed) != ("不止一个" in answer), (changed, answer)
+            # 读不到以前的消息、又只有一个人现在叫它时，不知道还有没有别人，不能说不止一个
+            unread = broken and "小明" in messages[-1]
+            assert ("不止一个" in answer) == (not changed and not unread), (changed, answer)
+            assert ("读不到以前的消息" in answer) == unread, (changed, answer)
+            assert changed or "不要换别的名字再试" in answer, answer
             return "".join(changed)
 
         return asyncio.run(run())

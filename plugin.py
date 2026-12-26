@@ -2821,6 +2821,7 @@ class AffinityPlugin(MaiBotPlugin):
 
         remembered = called(lambda ref: [*ref.remembered_names, *ref.fact_names, ref.user_id, ref.person_id])
         matches = called(lambda ref: ref.names_now) or remembered
+        ask = "请先在聊天里问清楚说的是谁，不要换别的名字再试；知道 ta 的 QQ 号就用 QQ 号；用命令时也可以 @ 对方。"
         # 谁都能换上别人的名字，所以只找到一个人时，还要看最近没在这里发言的人里有没有还叫它的
         silent = len(matches) == 1 and await self._was_last_called(
             name,
@@ -2828,18 +2829,18 @@ class AffinityPlugin(MaiBotPlugin):
             suspects={ref.user_id for ref in remembered},
             known={ref.user_id for ref in people.values() if ref.recent or ref.individual_id == matches[0].individual_id},
         )
+        if silent is None:
+            return None, f"读不到以前的消息，不知道还有没有别人叫「{name}」，什么都没有做。{ask}"
         if len(matches) > 1 or silent:
-            card_hint = "或 ta 在本群的群名片" if group_id else ""
-            return None, (
-                f"叫「{name}」的人不止一个，分不清是哪一位，什么都没有做。"
-                f"请改用对方的账号（QQ 号）{card_hint}；用命令时也可以 @ 对方。"
-            )
+            return None, f"叫「{name}」的人不止一个，分不清是哪一位，什么都没有做。{ask}"
         if matches:
             return matches[0], ""
-        return None, f"找不到名为「{name}」的人物（可试账号、昵称、别名或本群的群名片）。"
+        return None, f"找不到名为「{name}」的人物。"
 
-    async def _was_last_called(self, name: str, stream_id: str, *, suspects: set[str], known: set[str]) -> bool:
-        """有没有人在这个聊天里的最后一条消息带着这个名字，不管多早。读不到时当作有：宁可多问一句，也不猜。
+    async def _was_last_called(
+        self, name: str, stream_id: str, *, suspects: set[str], known: set[str]
+    ) -> Optional[bool]:
+        """有没有人在这个聊天里的最后一条消息带着这个名字，不管多早。读不到时返回 None：宁可多问一句，也不猜。
 
         看的是 suspects 里的账号，加上最早在这里叫这个名字的人；known 里的已经知道现在叫什么，不看，机器人自己也不看。
         最早的那位只能按一字不差的写法查（宿主的表只能照原样比，逐条翻太贵）；别的写法靠 suspects。
@@ -2858,7 +2859,7 @@ class AffinityPlugin(MaiBotPlugin):
             return any(_names_equal(name, row[column]) for row in last for column in seen_as)
         except Exception as exc:
             self.ctx.logger.warning("读不到以前的消息，不知道还有没有人叫「%s」 stream=%s: %s", name, stream_id, exc)
-            return True
+            return None
 
     # ------------------------------------------------------------------ #
     # 数据存取
