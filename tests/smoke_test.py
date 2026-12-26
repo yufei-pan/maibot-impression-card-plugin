@@ -1208,12 +1208,13 @@ class _FakeHost:
         assert chat_id and float(start_time) < float(end_time)
         if self.messages is None:
             return {"success": False, "error": "down"}
+        assert not filter_mai or limit == affinity.DEFAULT_RECENT_MESSAGES_LIMIT
         rows = [row for row in self.messages if not (filter_mai and row[0] == self.bot_account)]
         return [
             {
                 "timestamp": end_time,
                 "platform": "qq",
-                "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname}},
+                "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname, "user_cardname": f"名片{user_id}"}},
                 "is_command": text.startswith("/"),
                 "is_notify": text.startswith("[通知]"),
             }
@@ -1656,8 +1657,19 @@ def test_a_refresh_is_told_when_only_the_card_failed() -> None:
         plain = (await inst.send_impression_card(target="10001", stream_id="s1"))["content"]
         assert why in plain and "已刷新" not in plain, plain
 
+    async def failed_refresh() -> None:
+        host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 8}')
+        host.ctx.config.get = down
+        inst = _plugin_on(host)
+        inst._refresh_admin_only = False
+        tool = await inst.send_impression_card(target="10001", refresh_first=True, stream_id="s1")
+        result = await inst.cmd_refresh(platform="qq", user_id="10001", stream_id="s1")
+        for text in (tool["content"], result[1], host.sent[-1][1]):
+            assert "出错" in text and "已刷新" not in text, text
+
     asyncio.run(run(raises=True))
     asyncio.run(run(raises=False))
+    asyncio.run(failed_refresh())
     print("ok: a refresh is told when only the card failed")
 
 
@@ -1886,12 +1898,20 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     assert scored("10001", first, second)[0] == "10001" and scored("@10002", first, second)[0] == "10002"
     private = {"group_id": "", "user_id": "10002"}
     assert scored("", second, **private)[0] == scored("阿强", second, **private)[0] == "10002"
+    assert "小明" in scored("", second, **private)[1]
+    at = {"raw_message": [{"type": "at", "data": {"target_user_id": "10001"}}]}
+    for who in ({"user_id": "10001"}, {"user_id": "10002", "message": at}):
+        host = _FakeHost(people=people, messages=(first, second))
+        asyncio.run(_plugin_on(host).cmd_card(platform="qq", group_id="g1", stream_id="s1", **who))
+        assert "老王" in host.sent[-1][1] and "小明" not in host.sent[-1][1], host.sent
     # 私聊里对方改叫小明了，同样不会记到 10001 头上
     assert scored("小明", second, **private)[0] == ""
 
     # 以最新的一条为准；通知里的昵称可能是旧的，跟账号一样的不是昵称
-    for later in (("10002", "阿强", "[通知] 阿强戳了戳麦麦"), ("10002", "10002", "晚安")):
+    for later in (("10002", "阿强", "[通知] 阿强戳了戳麦麦"), ("10002", "10002", "晚安"), ("10002", "", "晚安")):
         assert scored("小明", ("10002", "强强", "在"), first, second, later)[0] == "10002", later
+    named = _FakeHost(people=[_person("10001", "小明", name="明仔")], messages=[first])
+    assert _scored(named, "小明")[0] == "10001", "没有别人叫小明，第一次的昵称还找得到 ta"
     # 只打过命令、有档案的人，命令里也带着 ta 现在的昵称
     host = _FakeHost(people=people[:1], messages=[first, ("10009", "小明", "/卡片")])
     inst = _plugin_on(host)
