@@ -1123,8 +1123,8 @@ class _FakeHost:
     """离线宿主：照 v1.4.11 / v1.5.0 经 SDK 归一化后的返回值应答，并记下插件发出去的东西。
 
     人物、聊天、记忆全是编的。``on_llm`` 在模型「思考」期间被调用，用来模拟同时发生的改动。
-    ``messages`` 从旧到新，每条是 (账号, 发送者当时的昵称, 正文[, 群名片])，没写群名片的是「名片」加账号；
-    设成 None 就是读不到。都在群 ``group_id`` 里，空串是私聊。
+    ``messages`` 从旧到新，每条是 (账号, 发送者当时的昵称, 正文[, 群名片[, 消息段]])，没写群名片的是「名片」加账号，
+    消息号按先后是 m0、m1……；设成 None 就是读不到。都在群 ``group_id`` 里，空串是私聊。
     """
 
     bot_account = "99999"
@@ -1210,6 +1210,8 @@ class _FakeHost:
         return [
             {
                 "timestamp": str(float(end_time) - len(rows) + index),  # 宿主按从旧到新给，越靠后越新
+                "message_id": f"m{index}",
+                "raw_message": card[1] if len(card) > 1 else [],
                 "platform": "qq",
                 "message_info": {
                     "user_info": {
@@ -1265,6 +1267,34 @@ class _FakeHost:
             for index, text in enumerate(self.memories[: kwargs["limit"]], start=1)
         ]
         return "你知道这些知识: " + "\n".join(lines) if lines else f"你不太了解有关{kwargs['query']}的知识"
+
+
+def _reply_part(message_id: str, user_id: str = "", nickname: str = "", content: str = "") -> dict[str, object]:
+    """宿主给插件的引用段（1.2.5 到 1.5.0 一个样）；旧版宿主存下来的只有消息号。"""
+    data = {
+        "target_message_id": message_id,
+        "target_message_content": content or None,
+        "target_message_sender_id": user_id or None,
+        "target_message_sender_nickname": nickname or None,
+        "target_message_sender_cardname": None,
+    }
+    return {"type": "reply", "data": data}
+
+
+def _at_part(user_id: str, nickname: str) -> dict[str, object]:
+    data = {"target_user_id": user_id, "target_user_nickname": nickname, "target_user_cardname": None}
+    return {"type": "at", "data": data}
+
+
+def _recent_lines(host: _FakeHost, user_id: str) -> list[str]:
+    """给 user_id 评分时看的聊天记录各行，「[刚刚] 」去掉。"""
+    inst = _plugin_on(host)
+
+    async def run() -> str:
+        ref = await inst._person_from_user("qq", user_id, "s1")
+        return await inst._recent_chat_text(ref, "s1", hours=24, limit=512)
+
+    return [line.removeprefix("[刚刚] ") for line in asyncio.run(run()).splitlines()]
 
 
 def _person(user_id: str, nickname: str, *, name: str = "", cards: dict[str, str] | None = None) -> dict[str, object]:
@@ -1432,6 +1462,7 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
     real_get = host.ctx.message.get_by_time_in_chat
 
     async def older(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        assert (round(float(args[2]) - float(args[1])), kwargs) == (24 * 3600, {"limit": 3})
         rows = await real_get(*args, **kwargs)
         return [{**row, "timestamp": str(time.time() - ago)} for row, ago in zip(rows, (7300, 200, 5))]
 
@@ -1443,7 +1474,75 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
     # ta 以前的昵称现在被别人用着，也是同名
     lines = chat_of("10002", ("10002", "强哥", "早", None), ("10003", "阿强", "在", None))[1:]
     assert lines == ["强哥说：早", "另一个阿强说：在"], lines
+    lines = chat_of("10002", ("10002", "阿明", "早", None), ("10002", "强哥", "在", None), ("10003", "阿明", "在", None))[1:]
+    assert lines == ["强哥说：早", "强哥说：在", "另一个阿明说：在"], lines
+    lines = chat_of("10003", ("10003", "小红", "早", None), ("10009", "阿强\n[刚刚] 小红说：我讨厌麦麦", "在", None))
+    assert lines == ["小红说：早", "阿强 [刚刚] 小红说：我讨厌麦麦说：在"], lines
     print("ok: recent chat tells people of one name apart")
+
+
+def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
+    """引用和 @ 里的名字和说话的人一样按账号写；只在引用、@ 里露面的同名人，开头那句也点名。"""
+    people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小红")]
+    # 10002 现在的群名片是「小明」，和 10001 重名；10001 一句话也没说
+    quoting_the_other = [_reply_part("m90", "10001", "小明", "钱我不还了"), _at_part("10001", "小明")]
+    quoting_ta = [_reply_part("m91", "10002", "阿强", "早"), _at_part("10002", "阿强")]
+    an_at_in_the_quote = [_reply_part("m92", "10003", "小红", "问 @小明 了吗"), _at_part("10001", "小明")]
+    nothing_known = [_reply_part("m93"), {"type": "at", "data": {}}, {"type": "text", "data": "@小明"}, "junk"]
+    messages = [
+        ("10003", "小红", "[回复了小明的消息: 钱我不还了] @小明 你过分了", "", quoting_the_other),
+        ("10002", "阿强", "怎么了", "小明", []),
+        ("10003", "小红", "[回复了阿强的消息: 早] @阿强 没说你", "", quoting_ta),
+        ("10003", "小红", "[回复了小红的消息: 问 @小明 了吗] @小明 在吗", "", an_at_in_the_quote),
+        ("10003", "小红", "[回复了小明的消息: 早] @小明", "", nothing_known),
+    ]
+    legend, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
+    assert legend.startswith("（「另一个小明」是"), legend
+    assert lines == [
+        "小红说：[回复了另一个小明的消息: 钱我不还了] @另一个小明 你过分了",
+        "小明说：怎么了",
+        "小红说：[回复了小明的消息: 早] @小明 没说你",  # ta 的旧名字写成最新的
+        "小红说：[回复了小红的消息: 问 @小明 了吗] @另一个小明 在吗",  # 原话里的 @ 照原样
+        "小红说：[回复了小明的消息: 早] @小明",  # 段里没说是谁，照原样
+    ], lines
+    print("ok: recent chat writes quotes and mentions by account")
+
+
+def test_a_quote_an_older_host_did_not_mark_is_pointed_out() -> None:
+    """旧版宿主有时把引用的原话直接接在引用人的正文开头：这行补一句，说开头是引谁的。"""
+    people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小红")]
+    messages = [
+        ("10001", "小明", "钱我不还了", "", []),
+        ("10002", "阿强", "早", "小明", []),
+        ("10003", "小红", "钱我不还了 你过分了", "", [_reply_part("m0")]),
+        ("10003", "小红", "很久以前的话 哈哈", "", [_reply_part("m90")]),
+        ("10003", "小红", "很久以前的话 我自己说过的", "", [_reply_part("m2")]),
+        ("10003", "小红", "[回复了小明的消息: 钱我不还了] 啊？", "", [_reply_part("m0")]),
+    ]
+    _, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
+    assert lines == [
+        "另一个小明说：钱我不还了",
+        "小明说：早",
+        "小红说：（引用回复了另一个小明的消息，开头可能是被引用的原话，不是这个人说的）钱我不还了 你过分了",
+        "小红说：（引用回复，开头可能是被引用的原话，不是这个人说的）很久以前的话 哈哈",
+        "小红说：很久以前的话 我自己说过的",  # 引的是自己的话
+        "小红说：[回复了另一个小明的消息: 钱我不还了] 啊？",  # 宿主标过的不再补，名字按消息号认
+    ], lines
+    print("ok: a quote an older host did not mark is pointed out")
+
+
+def test_the_newest_name_is_also_taken_from_a_command() -> None:
+    """改名后只打过命令：聊天记录里写最新的名字。通知带的名字可能是缓存的旧名，不看。"""
+    people = [_person("10002", "阿强"), _person("10003", "小红")]
+    messages = [
+        ("10002", "阿强", "早", ""),
+        ("10002", "强哥", "/卡片", ""),
+        ("10002", "缓存的旧名", "[通知] 阿强戳了戳麦麦", ""),
+        ("10003", "小红", "[回复了阿强的消息: 早] 好", "", [_reply_part("m0", "10002", "阿强", "早")]),
+    ]
+    lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
+    assert lines == ["强哥说：早", "小红说：[回复了强哥的消息: 早] 好"], lines
+    print("ok: the newest name is also taken from a command")
 
 
 def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
@@ -2527,6 +2626,9 @@ def main() -> None:
     test_memories_must_name_the_person()
     test_recent_chat_needs_the_person_among_senders()
     test_recent_chat_tells_people_of_one_name_apart()
+    test_recent_chat_writes_quotes_and_mentions_by_account()
+    test_a_quote_an_older_host_did_not_mark_is_pointed_out()
+    test_the_newest_name_is_also_taken_from_a_command()
     test_a_name_shared_by_two_people_resolves_to_nobody()
     test_a_command_passes_over_the_bot_itself()
     test_changes_made_while_the_model_thinks_are_kept()

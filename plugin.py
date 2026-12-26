@@ -2000,6 +2000,13 @@ def _message_user(msg: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
     return platform, user_id, nickname, cardname, str(group.get("group_id") or "").strip()
 
 
+def _quoted_or_mentioned(data: Mapping[str, Any], prefix: str) -> tuple[str, str]:
+    """引用段、@ 段里指的人：(账号, 宿主写进正文的名字)。没给账号时两个都是空串。"""
+    user_id = str(data.get(f"{prefix}_id") or "")
+    name = data.get(f"{prefix}_cardname") or data.get(f"{prefix}_nickname") or user_id
+    return (user_id, str(name)) if user_id else ("", "")
+
+
 def extract_speakers_newest_first(
     messages: Sequence[Any],
     *,
@@ -3943,6 +3950,7 @@ class AffinityPlugin(MaiBotPlugin):
         """当前聊天的最近记录。ta 在这段时间里没说过话就返回空串：那是别人的对话，不能算到 ta 头上。
 
         谁说的按账号认：谁都能换上 ta 的名字，所以同名的别人写成「另一个小明」；ta 中途换过名字的，都写最新的那个。
+        引用和 @ 里指到的人照样写。
         """
         if not stream_id or limit <= 0:
             return ""
@@ -3957,31 +3965,74 @@ class AffinityPlugin(MaiBotPlugin):
         if messages is None:
             self.ctx.logger.debug("获取最近聊天失败: %s", raw)
             return ""
-        said: list[tuple[str, str, str, str]] = []  # (账号, 名字, 时间, 正文)
+        said: list[tuple[str, str, str, Mapping[str, Any]]] = []  # (账号, 名字, 时间, 消息)
+        own_names: list[str] = []  # ta 用过的名字，命令带的也算：改名后可能只打过命令
+        senders: dict[str, tuple[str, str]] = {}  # 消息号 -> (账号, 名字)，旧版宿主的引用段只有消息号
         for msg in messages:
-            # 命令（如 /卡片）和通知（戳一戳、入群、撤回）不算说过话，宿主把它们也存成 ta 的消息。
-            if not isinstance(msg, Mapping) or msg.get("is_command") or msg.get("is_notify"):
+            # 通知（戳一戳、入群、撤回）宿主也存成 ta 的消息：不算说过话，带的名字还可能是旧的
+            if not isinstance(msg, Mapping) or msg.get("is_notify"):
                 continue
             _, user_id, nickname, cardname, _ = _message_user(msg)
+            name = cardname or nickname or user_id
+            if message_id := str(msg.get("message_id") or ""):
+                senders[message_id] = (user_id, name)
+            if user_id == ref.user_id:
+                own_names.append(name)
+            if msg.get("is_command"):  # 命令（如 /卡片）不算说过话
+                continue
             # 写过了多久，不写几点：宿主的时区不一定是群友那里的，模型却会写进简介（「凌晨还在聊天」）
             ago = int(now - _message_timestamp(msg)) // 60
             when = "刚刚" if ago < 1 else f"{ago}分钟前" if ago < 60 else f"{ago // 60}小时前"
-            said.append((user_id, cardname or nickname or user_id, when, str(msg.get("processed_plain_text") or "")))
-        own_names = [name for user_id, name, _, _ in said if user_id == ref.user_id]
-        if not own_names:
+            said.append((user_id, name, when, msg))
+        if not any(user_id == ref.user_id for user_id, *_ in said):
             self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)
             return ""
         names = [*own_names, *(value for _, value in _collect_person_identity_items(ref))]
-        lines: list[str] = []
         namesakes: dict[str, None] = {}
-        for user_id, name, when, text in said:
+
+        def shown(user_id: str, name: str) -> str:
+            """一个人在这些行里怎么写：ta 自己写最新的名字，同名的别人写「另一个小明」，其余照原名。"""
             if user_id == ref.user_id:
-                name = own_names[-1]
-            elif any(_names_equal(name, own) for own in names):
+                return own_names[-1]
+            if any(_names_equal(name, own) for own in names):
                 name = f"另一个{name}"
                 namesakes[name] = None
+            return name
+
+        lines: list[str] = []
+        for user_id, name, when, msg in said:
+            text = str(msg.get("processed_plain_text") or "")
+            unmarked = "[回复了" not in text
+            quoted: Optional[tuple[str, str]] = None  # 这条引用的是谁；不知道是谁时是两个空串
+            done = 0  # 各段按先后写进正文，从上一段之后找
+            for part in msg.get("raw_message") or ():
+                data = part.get("data") if isinstance(part, Mapping) else None
+                if not isinstance(data, Mapping):
+                    continue
+                if part.get("type") == "at":
+                    person, written = _quoted_or_mentioned(data, "target_user"), "@{}"
+                elif part.get("type") == "reply":
+                    person = _quoted_or_mentioned(data, "target_message_sender")
+                    if not person[0]:
+                        person = senders.get(str(data.get("target_message_id") or ""), person)
+                    quoted, written = person, "[回复了{}的消息"
+                else:
+                    continue
+                before = written.format(person[1])
+                if person[0] and (at := text.find(before, done)) >= 0:
+                    after = written.format(shown(*person))
+                    text = text[:at] + after + text[at + len(before) :]
+                    done = at + len(after)
+                # 引用的原话里的 @ 是原话，不是这条消息的
+                content = str(data.get("target_message_content") or "")
+                if content and (at := text.find(content, done)) >= 0:
+                    done = at + len(content)
+            if quoted is not None and unmarked and quoted[0] != user_id:
+                # 旧版宿主把引用的原话直接接在正文开头，看着像这个人说的
+                whose = f"了{shown(*quoted)}的消息" if quoted[0] else ""
+                text = f"（引用回复{whose}，开头可能是被引用的原话，不是这个人说的）{text}"
             # 一条消息只占一行：正文里能换行的话，谁都能假造一行别人说的话
-            lines.append(" ".join(f"[{when}] {name}说：{text}".split()))
+            lines.append(" ".join(f"[{when}] {shown(user_id, name)}说：{text}".split()))
         if namesakes:
             who = "、".join(f"「{name}」" for name in namesakes)
             lines.insert(
