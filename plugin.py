@@ -580,7 +580,9 @@ def parse_nudge_payload(
     *,
     allowed_keys: frozenset[str],
     max_abs_delta: float,
+    labels: Mapping[str, str] = {},
 ) -> tuple[dict[str, float], Optional[str]]:
+    """取出模型给的增量和简介。labels 是 {显示名: key}：模型常把「活跃」当成 key 写。"""
     if not isinstance(parsed, Mapping):
         return {}, None
     raw_deltas = parsed.get("deltas")
@@ -588,6 +590,7 @@ def parse_nudge_payload(
     if isinstance(raw_deltas, Mapping):
         for key, value in raw_deltas.items():
             name = str(key).strip()
+            name = labels.get(name, name)
             if name not in allowed_keys:
                 continue
             num = _finite_number(value)
@@ -3714,10 +3717,10 @@ class AffinityPlugin(MaiBotPlugin):
                     missing=True,
                     error="还没有这个人的印象档案。",
                 )
-            score_lines = [f"{self._total_label}: {_fmt_num(existing.total)}"]
+            score_lines = [f"total（{self._total_label}）: {_fmt_num(existing.total)}"]
             for dim in self._dimensions:
                 score_lines.append(
-                    f"{dim.label}: {_fmt_num(existing.scores.get(dim.key, self._default_score))}"
+                    f"{dim.key}（{dim.label}）: {_fmt_num(existing.scores.get(dim.key, self._default_score))}"
                 )
             current_scores_block = "\n".join(score_lines)
 
@@ -3803,7 +3806,10 @@ class AffinityPlugin(MaiBotPlugin):
                 return failed
 
             deltas, desc = parse_nudge_payload(
-                parsed, allowed_keys=allowed, max_abs_delta=self._light_max_abs_delta
+                parsed,
+                allowed_keys=allowed,
+                max_abs_delta=self._light_max_abs_delta,
+                labels={self._total_label: "total", **{dim.label: dim.key for dim in self._dimensions}},
             )
             async with self._store.lock:
                 # 增量加在现在的分数上；模型想的时候笔记若被改过，就不用它按旧笔记改写的那份。

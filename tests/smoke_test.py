@@ -2402,6 +2402,27 @@ def test_a_nudge_answer_promises_no_result() -> None:
     print("ok: a nudge answer promises no result")
 
 
+def test_a_nudge_takes_a_trait_by_its_label() -> None:
+    """模型常把「活跃」当成 key 写，以前这样的增量悄悄丢了；提示词里每一项也写明 key。"""
+    import json
+
+    first = affinity.DEFAULT_DIMENSIONS[0]
+    reply = json.dumps({"deltas": {first["label"]: 0.5, "好感度": 0.25, "没有这一项": 3}}, ensure_ascii=False)
+    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "小明", "早")], reply=reply)
+    inst = _plugin_on(host)
+
+    async def run() -> affinity.AffinityRecord:
+        ref = await inst._person_from_user("qq", "10001", "s1")
+        await inst._store.upsert(inst._new_record(ref))
+        await inst._nudge_record(ref, "s1")
+        return await inst._store.get(ref.person_id)
+
+    record = asyncio.run(run())
+    assert record.scores[first["key"]] == inst._default_score + 0.5 and record.total == inst._default_score + 0.25
+    assert f"{first['key']}（{first['label']}）: " in host.prompts[-1] and "total（" in host.prompts[-1]
+    print("ok: a nudge takes a trait by its label")
+
+
 def test_the_reminder_uses_the_nickname_of_the_message() -> None:
     """定期提醒里叫人用 ta 消息里的昵称：卡片上存的名字可能是改名前的，现在是别人的。"""
     from types import SimpleNamespace
@@ -2533,6 +2554,7 @@ def main() -> None:
     test_the_prompts_forbid_making_things_up()
     test_only_names_that_can_point_at_the_person_are_searched()
     test_a_nudge_answer_promises_no_result()
+    test_a_nudge_takes_a_trait_by_its_label()
     test_the_reminder_uses_the_nickname_of_the_message()
     test_a_command_answers_when_the_person_table_cannot_be_read()
     test_manifest_matches_the_release()
