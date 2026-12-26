@@ -2669,8 +2669,8 @@ class AffinityPlugin(MaiBotPlugin):
             ref.group_cardname_entries = [(group, card), *others] if card else others
         return people
 
-    async def _read_table(self, model_name: str) -> list[Mapping[str, Any]]:
-        rows = _unwrap_list_result(await self.ctx.db.get(model_name=model_name))
+    async def _read_table(self, model_name: str, **options: Any) -> list[Mapping[str, Any]]:
+        rows = _unwrap_list_result(await self.ctx.db.get(model_name=model_name, **options))
         if rows is None:
             raise RuntimeError(f"读取宿主的 {model_name} 表失败")
         return [row for row in rows if isinstance(row, Mapping)]
@@ -2810,10 +2810,16 @@ class AffinityPlugin(MaiBotPlugin):
             alike = [ref for ref in people.values() if any(_names_equal(name, own) for own in names_of(ref))]
             return [ref for ref in alike if name in names_of(ref)] or alike  # 一字不差的优先于忽略大小写的
 
-        matches = called(lambda ref: ref.names_now) or called(
-            lambda ref: [*ref.remembered_names, ref.user_id, ref.person_id]
+        remembered = called(lambda ref: [*ref.remembered_names, ref.user_id, ref.person_id])
+        matches = called(lambda ref: ref.names_now) or remembered
+        # 谁都能换上别人的名字，所以只找到一个人时，还要看最近没在这里发言的人里有没有还叫它的
+        silent = len(matches) == 1 and await self._was_last_called(
+            name,
+            stream_id,
+            suspects={ref.user_id for ref in remembered},
+            known={ref.user_id for ref in people.values() if ref.recent or ref.individual_id == matches[0].individual_id},
         )
-        if len(matches) > 1:
+        if len(matches) > 1 or silent:
             card_hint = "或 ta 在本群的群名片" if group_id else ""
             return None, (
                 f"叫「{name}」的人不止一个，分不清是哪一位，什么都没有做。"
@@ -2822,6 +2828,26 @@ class AffinityPlugin(MaiBotPlugin):
         if matches:
             return matches[0], ""
         return None, f"找不到名为「{name}」的人物（可试账号、昵称、别名或本群的群名片）。"
+
+    async def _was_last_called(self, name: str, stream_id: str, *, suspects: set[str], known: set[str]) -> bool:
+        """有没有人在这个聊天里的最后一条消息带着这个名字，不管多早。读不到时当作有：宁可多问一句，也不猜。
+
+        看的是 suspects 里的账号，加上最早在这里叫这个名字的人；known 里的已经知道现在叫什么，不看，机器人自己也不看。
+        """
+        bot = str(await self.ctx.config.get("bot.qq_account", "") or "").strip()
+        chat = {"session_id": stream_id, "is_notify": False}
+
+        async def one(order_by: str, **filters: str) -> list[Mapping[str, Any]]:
+            return await self._read_table("Messages", filters={**chat, **filters}, order_by=order_by, limit=1)
+
+        try:
+            first = [*await one("id", user_nickname=name), *await one("id", user_cardname=name)]
+            silent = (suspects | {row["user_id"] for row in first}) - known - {bot}
+            last = [row for user_id in silent for row in await one("-id", user_id=user_id)]
+            return any(_names_equal(name, own) for row in last for own in (row["user_nickname"], row["user_cardname"]))
+        except Exception as exc:
+            self.ctx.logger.warning("读不到以前的消息，不知道还有没有人叫「%s」 stream=%s: %s", name, stream_id, exc)
+            return True
 
     # ------------------------------------------------------------------ #
     # 数据存取

@@ -1178,7 +1178,17 @@ class _FakeHost:
         return {"success": False, "error": "no such field"}
 
     async def _db_get(self, model_name, filters=None, limit=None, order_by=None, single_result=False):
-        del order_by
+        if model_name == "Messages":  # 聊天里的全部消息，多早的都在；发送者是平铺的几列
+            assert filters.pop("is_notify") is False and limit == 1
+            if not filters.pop("session_id"):
+                return []
+            rows = [
+                {"user_id": user_id, "user_nickname": nickname, "user_cardname": card[0] if card else f"名片{user_id}"}
+                for user_id, nickname, text, *card in self.messages
+                if not text.startswith("[通知]")
+            ]
+            rows = {"id": rows, "-id": rows[::-1]}[order_by]
+            return [row for row in rows if all(row[key] == value for key, value in filters.items())][:limit]
         if model_name == "Individual":
             # 合并过的几个账号在宿主里只剩一行，别名是合并时留下的那个
             individuals: dict[str, dict[str, str]] = {}
@@ -1221,7 +1231,7 @@ class _FakeHost:
         return "\n".join(f"{nickname}: {text}" for _uid, nickname, text, *_ in self.messages[-limit:])
 
     async def _config_get(self, key, default=""):
-        return "麦麦" if key == "bot.nickname" else default
+        return {"bot.nickname": "麦麦", "bot.qq_account": self.bot_account}.get(key, default)
 
     async def _models(self):
         return ["planner", "utils", "replyer"]
@@ -1969,6 +1979,59 @@ def test_a_group_card_does_not_win_over_a_nickname() -> None:
     print("ok: a group card does not win over a nickname")
 
 
+def test_a_silent_member_keeps_their_name() -> None:
+    """换上别人的名字拿不走 ta 的分数：最后一次在这里发言时叫这个名字的人，不管多久没说话，都还算叫它。"""
+    chat = [("10003", "小红", str(n)) for n in range(affinity.DEFAULT_RECENT_MESSAGES_LIMIT)]
+    then = ("10001", "小明", "早", None)
+
+    def scored(first_nickname: str, thief: dict[str, object], *messages: tuple[object, ...], broken: bool = False) -> str:
+        """给「小明」打 9 分，返回分数变了的是谁。宿主第一次见到 10001 时叫 first_nickname（空的就是不认识），卡片上存的是「小明」。"""
+        people = [_person("10003", "小红"), thief, *([_person("10001", first_nickname)] if first_nickname else [])]
+        host = _FakeHost(people=people, messages=messages)
+        real_get = host.ctx.db.get
+
+        async def no_messages(model_name, **kwargs):
+            return {"success": False, "error": "down"} if model_name == "Messages" else await real_get(model_name, **kwargs)
+
+        if broken:
+            host.ctx.db.get = no_messages
+        inst = _plugin_on(host)
+
+        async def run() -> str:
+            stored = ("pid-10001", "qq", "10001", "小明") if first_nickname else ("qq_10001", "qq", "10001", "小李")
+            await inst._store.upsert(affinity.AffinityRecord(*stored, total=1))
+            answer = (await inst.set_score(value=9, target="小明", group_id="g1", stream_id="s1"))["content"]
+            changed = [pid for pid, *_ in inst._store._identities_sync() if inst._store._get_sync(pid).total == 9]
+            assert bool(changed) != ("不止一个" in answer), (changed, answer)
+            return "".join(changed)
+
+        return asyncio.run(run())
+
+    worn = ("10002", "阿强", "在", "小明")
+    for thief, *now in (
+        (_person("10002", "阿强"), ("10002", "小明", "在", None)),  # 换了昵称
+        (_person("10002", "阿强", cards={"g1": "小明"}), worn),  # 换了群名片
+        (_person("10002", "阿强", cards={"g1": "小明"}), worn, ("10002", "阿强", "在", None)),  # 用一下就取消
+        (_person("10002", "小明"), ("10002", "小明", "在", None)),  # 新来的账号，一来就叫这个
+    ):
+        for first in ("小明", "小李"):
+            assert scored(first, thief, then, *chat, *now) == "", (first, now)
+            assert scored(first, thief, *chat, *now, broken=True) == "", "读不到就问，不猜"
+            # 最后一次在这里发言时已经不叫这个名字了：不妨碍别人。通知里的昵称可能是旧的
+            poke = ("10001", "小明", "[通知] 小明戳了戳麦麦", None)
+            if len(now) == 1:
+                assert scored(first, thief, then, ("10001", "老王", "早", None), poke, *chat, *now) == "pid-10002"
+                assert scored(first, thief, *chat, *now) == "pid-10002", "没来过这里的同名人也不妨碍"
+        # 在 10001 来之前就用过这个名字，也一样
+        assert scored("小明", thief, ("10002", "小明", "早", None), then, *chat, *now) == ""
+        # 只打过命令的人，宿主不登记，叫小明的是 ta 当时的群名片
+        assert scored("", thief, ("10001", "小李", "/卡片", "小明"), *chat, *now) == ""
+        # 同一个人的另一个账号不是别人
+        if len(now) == 1:
+            assert scored("小明", {**thief, "individual_id": "ind-10001"}, then, *chat, *now) == "pid-10002"
+    print("ok: a silent member keeps their name")
+
+
 def test_who_wrote_here_is_known_by_what_their_messages_show() -> None:
     """最近在这里发过消息的人，现在叫什么看 ta 最新的一条；其余的人只有记着的称呼，没人现在叫它时才用。"""
     people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小明", cards={"g2": "小明"})]
@@ -2311,6 +2374,7 @@ def main() -> None:
     test_a_name_of_now_beats_a_remembered_one()
     test_a_nickname_belongs_to_who_carries_it_now()
     test_a_group_card_does_not_win_over_a_nickname()
+    test_a_silent_member_keeps_their_name()
     test_who_wrote_here_is_known_by_what_their_messages_show()
     test_a_given_alias_outlives_a_new_nickname()
     test_unreadable_messages_stop_only_what_goes_by_name()
