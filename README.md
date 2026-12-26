@@ -77,7 +77,7 @@
   - 库中可累积长文（在 `impression_note_size_limit` 内）；`append_impression` / `rewrite_impression` 逻辑相同。
   - 生成卡片时若超出 `size_limit`，**临时**用 LLM 精简卡面显示，**不改数据库**。
   - 长于 `size_limit` 的笔记，刷新和微调都**只改分数、不换掉它**；不想要了，就让麦麦改写（`rewrite_impression`）。不超过的，刷新时照旧重写。
-  - 建档或刷新时，模型写的新简介超过 `size_limit` 的，先精简到上限以内再存（精简不成就截断），不当成长笔记；关掉 `persistent_impression` 时也一样。微调把笔记写过 `size_limit` 的，按长笔记算。
+  - 建档或刷新时，模型写的新简介超过 `size_limit` 的，先精简到上限以内再存（精简不成就截断），不当成长笔记（关掉 `persistent_impression` 时也一样）。开着时，微调把笔记写过 `size_limit` 的，按长笔记算。
   - 超出 `impression_note_size_limit` 时，后台 LLM 精简并**写回数据库**（与 append / rewrite 无关）。精简期间笔记又被改过，或模型没能压到上限以内，就保留原文，等下次写入再试。
   - 建档、刷新或微调期间（模型要想几十秒）工具又改了分数或笔记，保留改过的；微调的增量加在当时的分数上。
 - **关闭 `persistent_impression`**：忽略 `impression_note_size_limit`，沿用旧行为——以 `size_limit` 为唯一上限，超出后在写入时后台精简入库；卡面读库，还超长时（精简没成功）临时精简或截断。
