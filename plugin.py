@@ -3972,7 +3972,7 @@ class AffinityPlugin(MaiBotPlugin):
             return ""
         said: list[tuple[str, str, str, Mapping[str, Any]]] = []  # (账号, 名字, 时间, 消息)
         own_names: list[str] = []  # ta 用过的名字，命令带的也算：改名后可能只打过命令
-        senders: dict[str, tuple[str, str]] = {}  # 消息号 -> (账号, 名字)，旧版宿主的引用段只有消息号
+        senders: dict[str, tuple[str, str, str]] = {}  # 消息号 -> (账号, 名字, 正文)，旧版宿主的引用段只有消息号
         for msg in messages:
             # 通知（戳一戳、入群、撤回）宿主也存成 ta 的消息：不算说过话，带的名字还可能是旧的
             if not isinstance(msg, Mapping) or msg.get("is_notify"):
@@ -3980,7 +3980,7 @@ class AffinityPlugin(MaiBotPlugin):
             _, user_id, nickname, cardname, _ = _message_user(msg)
             name = cardname or nickname or user_id
             if message_id := str(msg.get("message_id") or ""):
-                senders[message_id] = (user_id, name)
+                senders[message_id] = (user_id, name, str(msg.get("processed_plain_text") or ""))
             if user_id == ref.user_id:
                 own_names.append(name)
             if msg.get("is_command"):  # 命令（如 /卡片）不算说过话
@@ -4014,13 +4014,19 @@ class AffinityPlugin(MaiBotPlugin):
                 data = part.get("data") if isinstance(part, Mapping) else None
                 if not isinstance(data, Mapping):
                     continue
+                content = ""
                 if part.get("type") == "at":
                     person, written = _quoted_or_mentioned(data, "target_user"), "@{}"
                 elif part.get("type") == "reply":
                     person = _quoted_or_mentioned(data, "target_message_sender")
-                    if not person[0]:
-                        person = senders.get(str(data.get("target_message_id") or ""), person)
+                    sender_id, sender_name, content = senders.get(str(data.get("target_message_id") or ""), ("", "", ""))
+                    person = person if person[0] else (sender_id, sender_name)
+                    content = str(data.get("target_message_content") or content)
                     quoted, written = person, "[回复了{}的消息"
+                    if person[0] and content and text.startswith(content):
+                        # 引用的原话直接接在正文开头（旧版宿主；麦麦自己发的引用回复，各版本都是）：补成宿主平常的写法
+                        text = f"{written.format(person[1])}: {content}]{text[len(content) :]}"
+                        unmarked = False
                 else:
                     continue
                 before = written.format(person[1])
@@ -4029,11 +4035,10 @@ class AffinityPlugin(MaiBotPlugin):
                     text = text[:at] + after + text[at + len(before) :]
                     done = at + len(after)
                 # 引用的原话里的 @ 是原话，不是这条消息的
-                content = str(data.get("target_message_content") or "")
                 if content and (at := text.find(content, done)) >= 0:
                     done = at + len(content)
             if quoted is not None and unmarked and quoted[0] != user_id:
-                # 引用的原话直接接在正文开头（旧版宿主；麦麦自己发的引用回复，各版本都是），看着像这个人说的
+                # 旧版宿主没有标记的引用，原话又找不到：只能说开头可能是
                 whose = f"了{shown(*quoted)}的消息" if quoted[0] else ""
                 text = f"（引用回复{whose}，开头可能是被引用的原话，不是这个人说的）{text}"
             # 换行并成空格，一条消息只占一行。同一行里仍能写得像别人说的话，这里挡不住

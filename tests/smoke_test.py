@@ -1488,6 +1488,7 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
     quoting_the_other = [_reply_part("m90", "10001", "小明", "钱我不还了"), _at_part("10001", "小明")]
     quoting_ta = [_reply_part("m91", "10002", "阿强", "早"), _at_part("10002", "阿强")]
     an_at_in_the_quote = [_reply_part("m92", "10003", "小红", "问 @小明 了吗"), _at_part("10001", "小明")]
+    by_card = {"type": "at", "data": {**_at_part("10001", "旧昵称")["data"], "target_user_cardname": "小明"}}
     nothing_known = [_reply_part("m93"), {"type": "at", "data": {}}, {"type": "text", "data": "@小明"}, "junk"]
     messages = [
         ("10003", "小红", "[回复了小明的消息: 钱我不还了] @小明 你过分了", "", quoting_the_other),
@@ -1495,6 +1496,8 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
         ("10003", "小红", "[回复了阿强的消息: 早] @阿强 没说你", "", quoting_ta),
         ("10003", "小红", "[回复了小红的消息: 问 @小明 了吗] @小明 在吗", "", an_at_in_the_quote),
         ("10003", "小红", "[回复了小明的消息: 早] @小明", "", nothing_known),
+        ("10003", "小红", "@小明 @小明 别吵", "", [_at_part("10002", "小明"), by_card]),
+        ("10003", "小红", "@阿强 @小明 一起", "", [_at_part("10002", "阿强"), _at_part("10001", "小明")]),
     ]
     legend, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
     assert legend.startswith("（「另一个小明」是"), legend
@@ -1504,6 +1507,8 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
         "小红说：[回复了小明的消息: 早] @小明 没说你",  # ta 的旧名字写成最新的
         "小红说：[回复了小红的消息: 问 @小明 了吗] @另一个小明 在吗",  # 原话里的 @ 照原样
         "小红说：[回复了小明的消息: 早] @小明",  # 段里没说是谁，照原样
+        "小红说：@小明 @另一个小明 别吵",  # 先后不乱；群名片先于昵称
+        "小红说：@小明 @另一个小明 一起",  # 旧名字换成的「小明」，不会被下一个 @ 再换一次
     ], lines
     print("ok: recent chat writes quotes and mentions by account")
 
@@ -1519,16 +1524,22 @@ def test_a_quote_an_older_host_did_not_mark_is_pointed_out() -> None:
         ("10003", "小红", "很久以前的话 我自己说过的", "", [_reply_part("m2")]),
         ("10003", "小红", "[回复了小明的消息: 钱我不还了] 啊？", "", [_reply_part("m0")]),
         (_FakeHost.bot_account, "麦麦", "[回复消息] 好的", "", [_reply_part("m90")]),
+        (_FakeHost.bot_account, "麦麦", "[回复了小明的消息: 钱我不还了] 啊？ 消消气", "", [_reply_part("m5", "10003", "小红", "[回复了小明的消息: 钱我不还了] 啊？")]),
+        ("10001", "小明", "@小明 在吗", "", [_at_part("10002", "小明")]),
+        ("10003", "小红", "@小明 在吗 @小明 不在", "", [_reply_part("m8"), _at_part("10001", "小明")]),
     ]
     _, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
     assert lines == [
         "另一个小明说：钱我不还了",
         "小明说：早",
-        "小红说：（引用回复了另一个小明的消息，开头可能是被引用的原话，不是这个人说的）钱我不还了 你过分了",
+        "小红说：[回复了另一个小明的消息: 钱我不还了] 你过分了",
         "小红说：（引用回复，开头可能是被引用的原话，不是这个人说的）很久以前的话 哈哈",
         "小红说：很久以前的话 我自己说过的",  # 引的是自己的话
         "小红说：[回复了另一个小明的消息: 钱我不还了] 啊？",  # 宿主标过的不再补，名字按消息号认
         "麦麦说：[回复消息] 好的",  # 没有原话可接
+        "麦麦说：[回复了小红的消息: [回复了小明的消息: 钱我不还了] 啊？] 消消气",  # 原话自己也是引用
+        "另一个小明说：@小明 在吗",
+        "小红说：[回复了另一个小明的消息: @小明 在吗] @另一个小明 不在",
     ], lines
     print("ok: a quote an older host did not mark is pointed out")
 
