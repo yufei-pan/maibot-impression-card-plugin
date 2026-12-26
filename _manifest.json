@@ -43,7 +43,6 @@
     "knowledge.search",
     "person.get_id",
     "person.get_value",
-    "message.build_readable",
     "render.html2png",
     "send.text",
     "send.image",

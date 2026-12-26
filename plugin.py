@@ -210,7 +210,6 @@ DEFAULT_COLD_START_PROMPT_TEMPLATE = """你是印象卡片模块，是名为「{
 - 长期记忆（按 ta 的称呼和账号搜到的结果：每条都提到了这个称呼，但也可能同时在说别人，或者说的是另一个同名的人；只参考确实在说 ta 的内容，不必逐条照搬）：
 {memory_block}
 - 最近的聊天记录：
-  - 请求中quote后面跟的是消息id，指用户对之前的同一id消息进行了引用。
   - 在聊天记录中，不同的人正在互动，（{nickname}也是一位参与的用户），请注意辨别不同用户的身份。
 {recent_chat}
 {refresh_guidance}{existing_block}
@@ -239,7 +238,7 @@ DEFAULT_LIGHT_REFRESH_PROMPT_TEMPLATE = """你是印象卡片模块，是名为�
 关于这个人：
 {person_identities}
 最近的聊天记录（当前会话、较短窗口）：
-  - quote 后是消息 id。请辨别不同用户；{nickname} 也是参与者。
+  - 请辨别不同用户；{nickname} 也是参与者。
 {recent_chat}
 
 请只输出一个 JSON 对象（不要额外文字或代码块标记）：
@@ -1975,7 +1974,7 @@ def _unwrap_list_result(value: Any) -> list | None:
 
 
 def _unwrap_str_result(value: Any) -> str | None:
-    """``build_readable`` 失败时同样返回信封 dict；只有 str 才可写入 prompt。"""
+    """``knowledge.search`` 失败时同样返回信封 dict；只有 str 才是搜到的正文。"""
     return value if isinstance(value, str) else None
 
 
@@ -3931,36 +3930,54 @@ class AffinityPlugin(MaiBotPlugin):
         return "\n".join(lines) + "\n"
 
     async def _recent_chat_text(self, ref: PersonRef, stream_id: str, *, hours: int, limit: int) -> str:
-        """当前聊天的最近记录。ta 在这段时间里没说过话就返回空串：那是别人的对话，不能算到 ta 头上。"""
+        """当前聊天的最近记录。ta 在这段时间里没说过话就返回空串：那是别人的对话，不能算到 ta 头上。
+
+        谁说的按账号认：谁都能换上 ta 的名字，所以同名的别人写成「另一个小明」；ta 中途换过名字的，都写最新的那个。
+        """
         if not stream_id or limit <= 0:
             return ""
         now = time.time()
-        window: dict[str, Any] = {"start_time": str(now - hours * 3600), "end_time": str(now), "limit": limit}
         try:
-            raw_messages = await self.ctx.message.get_by_time_in_chat(stream_id, **window)
-            messages = _unwrap_list_result(raw_messages)
-            if messages is None:
-                self.ctx.logger.debug("获取最近聊天的发言者失败: 返回非列表 %s", raw_messages)
-                return ""
-            # 命令（如 /卡片）和通知（戳一戳、入群、撤回）不算说过话，宿主把它们也存成 ta 的消息。
-            senders = {
-                _message_user(msg)[1]
-                for msg in messages
-                if isinstance(msg, Mapping) and not (msg.get("is_command") or msg.get("is_notify"))
-            }
-            if ref.user_id not in senders:
-                self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)
-                return ""
-            # 在 Host 端查询并格式化；勿把上面返回的 dict 再传给 build_readable。
-            raw = await self.ctx.message.build_readable(messages=None, chat_id=stream_id, **window)
-            text = _unwrap_str_result(raw)
-            if text is None:
-                self.ctx.logger.debug("获取最近聊天失败: 返回非字符串 %s", raw)
-                return ""
-            return text
+            raw: Any = await self.ctx.message.get_by_time_in_chat(
+                stream_id, str(now - hours * 3600), str(now), limit=limit
+            )
         except Exception as exc:
-            self.ctx.logger.debug("获取最近聊天失败: %s", exc)
+            raw = exc
+        messages = _unwrap_list_result(raw)
+        if messages is None:
+            self.ctx.logger.debug("获取最近聊天失败: %s", raw)
             return ""
+        said: list[tuple[str, str, str, str]] = []  # (账号, 名字, 时间, 正文)
+        for msg in messages:
+            # 命令（如 /卡片）和通知（戳一戳、入群、撤回）不算说过话，宿主把它们也存成 ta 的消息。
+            if not isinstance(msg, Mapping) or msg.get("is_command") or msg.get("is_notify"):
+                continue
+            _, user_id, nickname, cardname, _ = _message_user(msg)
+            when = time.strftime("%m-%d %H:%M", time.localtime(_message_timestamp(msg)))
+            said.append((user_id, cardname or nickname or user_id, when, str(msg.get("processed_plain_text") or "")))
+        own_names = [name for user_id, name, _, _ in said if user_id == ref.user_id]
+        if not own_names:
+            self.ctx.logger.debug("最近聊天里没有 user_id=%s 的发言，不作参考", ref.user_id)
+            return ""
+        names = [*own_names, *(value for _, value in _collect_person_identity_items(ref))]
+        lines: list[str] = []
+        namesakes: dict[str, None] = {}
+        for user_id, name, when, text in said:
+            if user_id == ref.user_id:
+                name = own_names[-1]
+            elif any(_names_equal(name, own) for own in names):
+                name = f"另一个{name}"
+                namesakes[name] = None
+            # 一条消息只占一行：正文里能换行的话，谁都能假造一行别人说的话
+            lines.append(" ".join(f"[{when}] {name}说：{text}".split()))
+        if namesakes:
+            who = "、".join(f"「{name}」" for name in namesakes)
+            lines.insert(
+                0,
+                f"（{who}是和 ta 同名的别人：那个人说的话、做的事都不算 ta 的，简介里也不要提。"
+                "有人夸或骂这个名字时，先看清说的是哪一位。）",
+            )
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ #
     # 卡片生成与发送
