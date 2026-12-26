@@ -2089,6 +2089,17 @@ def test_a_silent_member_keeps_their_name() -> None:
         (_person("10002", "小明"), ("10002", "小明", "在", None)),
     ):
         assert scored("小李", thief, *earlier, then, *chat, now) == "", thief
+    # 宿主第一次见到 10001 时叫别的，也没有卡片：靠这个名字在这里最早的那条消息想到 ta
+    people = [_person("10001", "小李"), _person("10002", "阿强"), _person("10003", "小红")]
+    host = _FakeHost(people=people, messages=[then, *chat, ("10002", "小明", "在", None)])
+    assert _scored(host, "小明")[0] == ""
+    # 命令也一样，不会给出冒充的人的卡片
+    command = {"matched_groups": {"target": "小明"}, "user_id": "10003", "group_id": "g1", "stream_id": "s1"}
+    ref, error = asyncio.run(_plugin_on(host)._resolve_query_target(command))
+    assert ref is None and "不止一个" in error, error
+    # 唯一对得上的人只是第一次见到时叫过它、没在这里说过话，也要看
+    people[1] = _person("10002", "小明")
+    assert _scored(_FakeHost(people=people, messages=[then, *chat]), "小明")[0] == ""
     # 只打过命令、有卡片的人很久没说话，有人把 ta 的账号当昵称：「10009」可能说的是 ta
     said = [("10009", "小周", "/卡片"), *chat, ("10002", "10009", "在")]
     inst = _plugin_on(_FakeHost(people=[_person("10002", "阿强")], messages=said))
@@ -2138,6 +2149,8 @@ def test_who_wrote_here_is_known_by_what_their_messages_show() -> None:
     before = ("10002", "强强", "在")
     assert scored("强强", before, ("10002", "阿强", "在"))[0] == "10002"
     assert scored("强强", before, ("10002", "阿强", "在"), ("10001", "强强", "早"))[0] == "10001"
+    # 更早的群名片也是
+    assert scored("强哥", ("10002", "阿强", "在", "强哥"), ("10002", "阿强", "在", "阿明"))[0] == "10002"
     # 1.4.0 及以前的宿主没有 individual_id：一个人的别名，不会因为是另一个人第一次的昵称就不算别名
     old = [_person("10001", "小红", name="小明"), _person("10002", "小明")]
     for person in old:
