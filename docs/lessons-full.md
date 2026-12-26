@@ -16,9 +16,32 @@ entries go last, in the same commit as the change:
 - Changed: a `target` that is a name is compared without regard to case, full or half width, spaces and
   symbols, and the exact spelling no longer beats another one. `Tom` and `tom` now ask who is meant.
 - Why we had to change: a member could take another member's scores by taking the name in a slightly
-  different spelling (another case, brackets, full width, one more sign). The model that names people
-  often wrote the newcomer's spelling when it meant the other one.
+  different spelling. The model that names people often wrote the newcomer's spelling when it meant
+  the other one.
 - Original design was wrong because: it read a difference in spelling as a sign of who was meant, while
   the spelling is chosen by the members themselves and retyped by a model.
 - Lesson: where anybody can choose the name they are found by, compare names as a reader would take
   them, not character by character, and ask when two people match.
+
+## 2026-12-26 A chat shown to a model names people by account
+- Changed: the lines in `{recent_chat}` are built by the plugin from the stored messages, no longer by
+  the host's `message.build_readable`. A namesake of the person to score is written as `另一个小明`, the
+  person's own lines all carry their newest name, the time is a clock time, one message is one line, and
+  commands and notices are left out.
+- Why we had to change: with two people of one name in the chat, the person to score was given what the
+  other one had said and done.
+- Original design was wrong because: it checked by account whether the person had spoken at all, then
+  showed the model lines that carried only names. With a mark in front of the person's own lines and a
+  note about it, a model still mixed the two up in 3 of 3 tries; with a different name it did not.
+- Lesson: when a model judges one person from a chat, tell people apart by account and write a namesake
+  under a different name; a mark beside the same name is not enough, the model goes by the name.
+
+## 2026-12-26 An answer to a model is its next step
+- Changed: when a name fits more than one person, the answer says to ask in the chat who is meant and not
+  to try another name. "Not found" no longer lists other kinds of names to try.
+- Why we had to change: the answer offered the group card or another name, and the model then used a name
+  of the person it could see, who was not always the one meant.
+- Original design was wrong because: the hint was written for a person who knows who is meant. A model
+  takes every hint as a way to finish the task.
+- Lesson: when a look-up cannot tell who is meant, say only what leads to the right person (ask in the
+  chat, the account number); other things to try get tried, and one of them can be somebody else.

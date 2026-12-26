@@ -9,3 +9,5 @@ same commit as the change. Never merge lines to save space; before this file pas
 Claude Code read returns, measured 2026-11-15), ask the user.
 
 - **2026-12-25 A look-alike spelling is the same name**: where anybody can choose the name they are found by, compare names as a reader would take them, not character by character, and ask when two people match; a rule that prefers the exact spelling lets one person take another's place by writing the name a little differently.
+- **2026-12-26 A chat shown to a model names people by account**: when a model judges one person from a chat, tell people apart by account and write a namesake under a different name; a mark beside the same name is not enough, the model goes by the name.
+- **2026-12-26 An answer to a model is its next step**: when a look-up cannot tell who is meant, say only what leads to the right person (ask in the chat, the account number); other things to try get tried, and one of them can be somebody else.
