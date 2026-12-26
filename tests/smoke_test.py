@@ -1913,6 +1913,9 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     # 只打过命令、没有卡片的人不在名单上，ta 现在叫小明也算数：旧昵称不再认给原来的人
     user_id, answer = scored("小明", first, ("10009", "小明", "/卡片"))
     assert user_id == "" and "找不到" in answer, (user_id, answer)
+    # 别人在别的群里的名片叫小明，在这个群不算：旧昵称还找得到 ta
+    carded = [people[0], _person("10002", "阿强", cards={"g2": "小明"})]
+    assert _scored(_FakeHost(people=carded, messages=[first]), "小明")[0] == "10001"
     print("ok: a nickname belongs to who carries it now")
 
 

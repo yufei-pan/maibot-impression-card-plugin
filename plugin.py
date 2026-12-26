@@ -2606,11 +2606,13 @@ class AffinityPlugin(MaiBotPlugin):
                 nicknames[platform, user_id] = nickname
         return nicknames
 
-    async def _known_people(self, nicknames: Optional[Mapping[tuple[str, str], str]]) -> dict[str, PersonRef]:
+    async def _known_people(
+        self, nicknames: Optional[Mapping[tuple[str, str], str]], group_id: str = ""
+    ) -> dict[str, PersonRef]:
         """可能被提到的所有人，按 person_id 一人一条：宿主人物表里的，加上只有档案的（只打过命令的人）。
 
         nicknames 是 _recent_nicknames 给的：最近说过话的人，昵称以那里的为准，其余的人以人物表为准。
-        建档时的别名和昵称、档案里存的名字只是记着的旧称呼，现在归了别人就去掉。
+        建档时的别名和昵称、档案里存的名字只是记着的旧称呼，现在归了别人就去掉；给了 group_id 时别的群里的名片不算。
         不设条数上限：漏掉一个人，就会把重名当成唯一。读不到人物表时报错，不当作「没有这个人」。
         """
         assert self._store is not None
@@ -2662,7 +2664,7 @@ class AffinityPlugin(MaiBotPlugin):
 
         bearers: dict[str, set[str]] = {}
         for ref in people.values():
-            for name in ref.current_names():
+            for name in ref.current_names(group_id):
                 bearers.setdefault(name.casefold(), set()).add(ref.individual_id)
         listed = {(ref.platform, ref.user_id) for ref in people.values()}
         for account, name in nicknames.items():
@@ -2803,7 +2805,7 @@ class AffinityPlugin(MaiBotPlugin):
         """
         name = _normalize_person_target(text)
         nicknames = await self._recent_nicknames(stream_id)
-        people = await self._known_people(nicknames)
+        people = await self._known_people(nicknames, group_id)
         account = people.get(await self.ctx.person.get_id(platform, name)) if name else None
         if account is not None and account.registered:
             return account, ""
