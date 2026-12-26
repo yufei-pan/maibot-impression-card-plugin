@@ -1946,9 +1946,13 @@ def test_a_text_the_model_wrote_too_long_is_not_a_long_note() -> None:
     print("ok: a text the model wrote too long is not a long note")
 
 
-def test_a_card_deleted_during_a_refresh_is_made_anew() -> None:
-    """模型评分时有人把这一行删了（照已知限制里的办法清旧内容）：写这次的评估，不是一张空卡。"""
-    host = _FakeHost(people=[_person("10001", "小明")], reply='{"total": 8, "scores": {"joy": 7}, "description": "新的"}')
+def test_a_card_deleted_while_the_model_thinks() -> None:
+    """有人把这一行删了（照已知限制里的办法清旧内容）：刷新写这次的评估，不是一张空卡；微调不把旧的写回去。"""
+    host = _FakeHost(
+        people=[_person("10001", "小明")],
+        messages=[("10001", "小明", "在")],
+        reply='{"total": 8, "scores": {"joy": 7}, "description": "新的"}',
+    )
     inst = _plugin_on(host)
 
     async def deleted() -> None:
@@ -1963,8 +1967,12 @@ def test_a_card_deleted_during_a_refresh_is_made_anew() -> None:
         record = await inst._store.get("pid-10001")
         assert (record.total, record.scores["joy"], record.description) == (8, 7, "新的")
 
+        host.reply = '{"deltas": {"total": 1}}'
+        outcome = await inst._nudge_record(await inst._person_from_user("qq", "10001", "s1"), "s1")
+        assert outcome.missing and await inst._store.get("pid-10001") is None
+
     asyncio.run(run())
-    print("ok: a card deleted during a refresh is made anew")
+    print("ok: a card deleted while the model thinks")
 
 
 def test_the_card_database_is_used_by_one_thread_at_a_time() -> None:
@@ -2787,7 +2795,7 @@ def main() -> None:
     test_the_card_note_is_cut_to_size_without_persistence()
     test_a_refresh_without_an_answer_changes_nothing()
     test_a_text_the_model_wrote_too_long_is_not_a_long_note()
-    test_a_card_deleted_during_a_refresh_is_made_anew()
+    test_a_card_deleted_while_the_model_thinks()
     test_the_card_database_is_used_by_one_thread_at_a_time()
     test_a_refresh_keeps_a_long_note()
     test_the_alias_in_use_is_the_current_one()

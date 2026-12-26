@@ -1518,7 +1518,7 @@ def _hoist_dimensions_for_toml(config: Mapping[str, Any]) -> dict[str, Any]:
 # 生效配置解析（None / 空 = 跟随代码默认）
 # --------------------------------------------------------------------------- #
 def component_rpc_timeout_ms(llm_rpc_timeout_ms: int) -> int:
-    """Host 调用本插件组件时的等待上限：按评分一次、为卡面精简一次长笔记来算，再加 10 秒。"""
+    """Host 调用本插件组件时的等待上限：按评分一次、精简一次来算，再加 10 秒。"""
     return 2 * int(llm_rpc_timeout_ms) + COMPONENT_RPC_HEADROOM_MS
 
 
@@ -3825,7 +3825,9 @@ class AffinityPlugin(MaiBotPlugin):
             )
             async with self._store.lock:
                 # 增量加在现在的分数上；模型想的时候笔记若被改过，就不用它按旧笔记改写的那份。
-                record = await self._store.get(ref.person_id) or existing
+                record = await self._store.get(ref.person_id)
+                if record is None:  # 期间被删掉了：不拿旧的写回去
+                    return NudgeOutcome(record=None, applied=[], note_changed=False, missing=True)
                 self._sync_identity(record, ref)
                 record, applied, note_changed = apply_nudge_to_record(
                     record,
