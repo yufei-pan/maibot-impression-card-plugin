@@ -2109,6 +2109,27 @@ def test_a_nudge_answer_promises_no_result() -> None:
     print("ok: a nudge answer promises no result")
 
 
+def test_the_reminder_uses_the_nickname_of_the_message() -> None:
+    """定期提醒里叫人用 ta 消息里的昵称：卡片上存的名字可能是改名前的，现在是别人的。"""
+    from types import SimpleNamespace
+
+    host = _FakeHost(people=[_person("10001", "小明")], messages=[("10001", "老王", "早")])
+
+    async def trigger(**_kwargs: object) -> None:
+        return None
+
+    host.ctx.maisaka.proactive = SimpleNamespace(trigger=trigger)
+    inst = _plugin_on(host)
+
+    async def run() -> None:
+        await inst._store.upsert(affinity.AffinityRecord(person_id="pid-10001", user_id="10001", display_name="小明"))
+        await inst._fire_proactive_stream("s1", now=1000.0, interval_s=100.0)
+
+    asyncio.run(run())
+    assert "老王（10001）：好感度" in host.context[0] and "小明" not in host.context[0], host.context
+    print("ok: the reminder uses the nickname of the message")
+
+
 def test_a_command_answers_when_the_person_table_cannot_be_read() -> None:
     host = _FakeHost(people=[_person("10001", "小明")])
     inst = _plugin_on(host)
@@ -2212,6 +2233,7 @@ def main() -> None:
     test_the_prompts_forbid_making_things_up()
     test_only_names_that_can_point_at_the_person_are_searched()
     test_a_nudge_answer_promises_no_result()
+    test_the_reminder_uses_the_nickname_of_the_message()
     test_a_command_answers_when_the_person_table_cannot_be_read()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")

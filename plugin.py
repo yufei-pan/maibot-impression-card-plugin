@@ -2379,7 +2379,7 @@ class AffinityPlugin(MaiBotPlugin):
                 if record:
                     people.append(
                         BriefingPerson(
-                            display_name=record.display_name or speaker.nickname,
+                            display_name=speaker.nickname,  # 卡片上存的名字可能是改名前的，现在是别人的
                             user_id=speaker.user_id,
                             has_card=True,
                             total=record.total,
