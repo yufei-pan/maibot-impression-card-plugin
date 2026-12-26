@@ -350,24 +350,13 @@ def test_helpers() -> None:
         "你知道这些知识: 1. 爱开玩笑\n2. 写代码"
     ) == ["爱开玩笑", "写代码"]
     assert affinity._memory_points_from_knowledge_content("你不太了解有关 foo 的知识") == []
-    assert affinity._identifying_names(
-        affinity.PersonRef(
-            person_id="p1",
-            platform="qq",
-            user_id="99",
-            user_nickname="Nick",
-            person_name="Alias",
-            group_cardnames=["CardA", "nick", "安"],
-            remembered_names=["旧名"],
-        ),
-    ) == ["Alias", "Nick", "CardA", "旧名", "99"]
+    assert affinity._identifying_names(["Alias", "Nick", "CardA", "nick", "安", "旧名", "99"]) == [
+        "Alias", "Nick", "CardA", "旧名", "99",
+    ]
     assert affinity._format_memory_block(["甲", "乙"], max_chars=100) == "  - 甲\n  - 乙"
     assert affinity._format_memory_block([], max_chars=100) == "  （无）"
     assert affinity._merge_memory_points(["甲"], ["乙", "甲"], max_items=10) == ["甲", "乙"]
-    assert affinity._parse_group_cardnames(
-        '[{"group_id": "1", "group_cardname": "小麦"}, {"group_id": "2", "group_cardname": "大麦"}]'
-    ) == ["小麦", "大麦"]
-    assert affinity._parse_group_cardnames("单群名片") == ["单群名片"]
+    assert affinity._parse_group_cardname_entries("单群名片") == [("", "单群名片")]
     assert affinity._text_byte_len("你好") == 6
     assert affinity._text_within_limit("abc", 3, "chars")
     assert affinity._limit_label(256, "chars") == "256 字符"
@@ -383,8 +372,7 @@ def test_helpers() -> None:
         user_id="123456789",
         user_nickname="DUser",
         person_name="demonte",
-        group_cardname_entries=[("111", "小麦"), ("222", "大麦"), ("", "kes")],
-        group_cardnames=["小麦", "大麦"],
+        group_cardname_entries=[("111", "小麦"), ("222", "大麦"), ("333", "小麦"), ("", "kes")],
         remembered_names=["小麦"],
     )
     identities = affinity._format_person_identities(ref)
@@ -393,9 +381,7 @@ def test_helpers() -> None:
     assert "demonte" in identities
     assert "群 111" in identities
     assert "均指同一人" in identities
-    assert ref.current_names() == ["demonte", "DUser", "小麦", "大麦", "kes"]
-    assert ref.current_names("111") == ["demonte", "DUser", "小麦", "kes"]
-    assert ref.current_names("333") == ["demonte", "DUser", "kes"]
+    assert ref.group_cardname == "小麦、大麦、kes"
     entries = affinity._parse_group_cardname_entries(
         '[{"group_cardname": "kes"}, {"group_id": "1", "group_cardname": "小麦"}]'
     )
@@ -1136,10 +1122,12 @@ class _FakeHost:
     """离线宿主：照 v1.4.11 / v1.5.0 经 SDK 归一化后的返回值应答，并记下插件发出去的东西。
 
     人物、聊天、记忆全是编的。``on_llm`` 在模型「思考」期间被调用，用来模拟同时发生的改动。
-    ``messages`` 从旧到新，每条是 (账号, 发送者当时的昵称, 正文)；设成 None 就是读不到。
+    ``messages`` 从旧到新，每条是 (账号, 发送者当时的昵称, 正文[, 群名片])，没写群名片的是「名片」加账号；
+    设成 None 就是读不到。都在群 ``group_id`` 里，空串是私聊。
     """
 
     bot_account = "99999"
+    group_id = "g1"
 
     def __init__(self, *, people=(), memories=(), messages=(), reply="{}", accepts=True):
         from types import SimpleNamespace
@@ -1214,16 +1202,23 @@ class _FakeHost:
             {
                 "timestamp": str(float(end_time) - len(rows) + index),  # 宿主按从旧到新给，越靠后越新
                 "platform": "qq",
-                "message_info": {"user_info": {"user_id": user_id, "user_nickname": nickname, "user_cardname": f"名片{user_id}"}},
+                "message_info": {
+                    "user_info": {
+                        "user_id": user_id,
+                        "user_nickname": nickname,
+                        "user_cardname": card[0] if card else f"名片{user_id}",
+                    },
+                    "group_info": {"group_id": self.group_id, "group_name": "群"} if self.group_id else None,
+                },
                 "is_command": text.startswith("/"),
                 "is_notify": text.startswith("[通知]"),
             }
-            for index, (user_id, nickname, text) in enumerate(rows)
+            for index, (user_id, nickname, text, *card) in enumerate(rows)
         ]
 
     async def _build_readable(self, messages=None, *, chat_id, start_time, end_time, limit):
         assert messages is None and chat_id and float(start_time) < float(end_time)
-        return "\n".join(f"{nickname}: {text}" for _uid, nickname, text in self.messages[-limit:])
+        return "\n".join(f"{nickname}: {text}" for _uid, nickname, text, *_ in self.messages[-limit:])
 
     async def _config_get(self, key, default=""):
         return "麦麦" if key == "bot.nickname" else default
@@ -1381,7 +1376,7 @@ def test_recent_chat_needs_the_person_among_senders() -> None:
 
 
 def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
-    """重名时谁也不改、谁的卡也不发，并说明该给什么；在群里，恰好一人的本群名片就是这个名字时认作 ta。"""
+    """重名时谁也不改、谁的卡也不发，并说明该给什么；群名片叫这个名字的，也不比昵称叫这个名字的更算数。"""
     people = [
         _person("10001", "小明", cards={"g1": "小明"}),
         _person("10002", "小明", cards={"g2": "明哥"}),
@@ -1403,14 +1398,15 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
         return "".join(users), answer["content"]
 
     async def run() -> None:
-        # g2 里 10002 的名片是「明哥」，在那里叫「小明」的是没设名片的另一位：谁也不能选
-        for target, group_id in (("小明", ""), ("小明", "g2"), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1")):
+        # g1 里 10001 的名片是「小明」，g2 里 10002 的是「明哥」：两个人都叫小明，在哪个群都谁也不能选
+        for target, group_id in (
+            ("小明", ""), ("小明", "g1"), ("小明", "g2"), ("小明", "g3"), ("KES", "g1"), ("小红", ""), ("路人1", "g1"),
+        ):
             user_id, answer = await changed(target, group_id)
             assert user_id == "", f"{target} 重名，却改了 {user_id}"
             assert "账号" in answer and "不止一个" in answer, answer
             assert ("本群的群名片" in answer) == bool(group_id) and "引用" not in answer, answer
         for target, group_id, expected in (
-            ("小明", "g1", "10001"),
             ("小红", "g1", "10003"),  # 别的群里的名片在这个群不算称呼
             ("明哥", "", "10002"),
             ("kes", "", "10006"),
@@ -1426,7 +1422,7 @@ def test_a_name_shared_by_two_people_resolves_to_nobody() -> None:
         assert ref is None and "找不到" in error, error
 
     asyncio.run(run())
-    print("ok: a shared name resolves to nobody, unless exactly one is in this group")
+    print("ok: a shared name resolves to nobody")
 
 
 def test_a_command_passes_over_the_bot_itself() -> None:
@@ -1788,8 +1784,11 @@ def test_the_alias_in_use_is_the_current_one() -> None:
 
 
 def test_digits_are_an_account_only_when_somebody_has_it() -> None:
-    """纯数字：认识的人里有这个账号才当账号，否则按名字找；谁都不是就照实说，不建档不出卡。"""
-    host = _FakeHost(people=[_person("10001", "小明"), _person("10002", "2333"), _person("10003", "10001")])
+    """纯数字：有人用着这个账号才当账号，否则按名字找；谁都不是就照实说，不建档不出卡。"""
+    host = _FakeHost(
+        people=[_person("10001", "小明"), _person("10002", "2333"), _person("10003", "10001")],
+        messages=[("10002", "2333", "在"), ("10009", "小周", "/卡片"), ("10003", "10009", "在")],
+    )
     inst = _plugin_on(host)
     command = {"platform": "qq", "user_id": "10001", "stream_id": "s1"}
 
@@ -1798,8 +1797,9 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
         ghost = affinity.AffinityRecord(person_id="qq_2333", platform="qq", user_id="2333", display_name="2333")
         await inst._store.upsert(ghost)
 
-        assert "2333" in (await inst.set_score(value=9, target="2333"))["content"]
+        assert "2333" in (await inst.set_score(value=9, target="2333", stream_id="s1"))["content"]
         assert (await inst._store.get("pid-10002")).total == 9
+        assert "不止一个" in (await inst.set_score(value=9, target="2333"))["content"], "不知道是哪个聊天，两个都可能是"
         assert "小明" in (await inst.set_score(value=8, target="@10001"))["content"], "账号优先于同样写法的昵称"
         assert await inst._store.get("pid-10003") is None
 
@@ -1811,13 +1811,17 @@ def test_digits_are_an_account_only_when_somebody_has_it() -> None:
 
         ref, _ = await inst._resolve_query_target({**command, "matched_groups": {"target": "2333"}})
         assert ref.user_id == "10002"
+        # 只打过命令、还没有卡片的人：宿主不登记，但 ta 的消息说明有人用着这个账号
+        assert "小周" in (await inst.set_score(value=7, target="10009", stream_id="s1"))["content"]
+        record = await inst._store.get("qq_10009")
+        assert (record.total, record.user_id, record.display_name) == (7, "10009", "小周")
 
     asyncio.run(run())
     print("ok: digits are an account only when somebody has it")
 
 
 def test_a_name_of_now_beats_a_remembered_one() -> None:
-    """改名以后：现在的称呼说了算；记着的旧称呼（建档时的别名、档案里存的名字）只在没人叫它时才认得出人。"""
+    """改名以后：现在的称呼说了算；记着的称呼（宿主人物表里的、档案里存的）只在没人叫它时才认得出人。"""
 
     def resolve(people, aliases, stored, target: str, **kwargs) -> str:
         """target 指的人的账号；谁也不是时返回回答。stored 是 {账号: 档案里存的名字}。"""
@@ -1842,17 +1846,17 @@ def test_a_name_of_now_beats_a_remembered_one() -> None:
     # 两个人都改名叫老王，只有一个有档案；或档案里的旧名现在归了另两个人
     assert "不止一个" in resolve(two, {"10001": "老王", "10002": "老王"}, {"10001": "老王"}, "老王")
     assert "不止一个" in resolve(three, {"10001": "老李", "10002": "老王", "10003": "老王"}, {"10001": "老王"}, "老王")
-    # 一个人改成了另一个人的昵称
-    assert "不止一个" in resolve(two, {"10001": "乙乙"}, {}, "乙乙")
+    # 另外给一个人起的别名，是另一个人第一次的昵称：别名一直是现在的，那个昵称不知道还用不用
+    assert resolve(two, {"10001": "乙乙"}, {}, "乙乙") == "10001"
     # 旧名归了一个人就是那个人；没人叫它时仍找得到以前叫它的人
     assert resolve(two, {"10001": "老李", "10002": "老王"}, {"10001": "老王"}, "老王") == "10002"
     assert resolve(two, {"10001": "老李"}, {"10001": "老王"}, "老王") == "10001"
     assert "不止一个" in resolve(two, {}, {"10001": "老王", "10002": "老王"}, "老王")
-    # 一个人合并过的两个账号：两份档案，分不清要改哪一份；在有名片的群里分得清
+    # 一个人合并过的两个账号：两份档案，按别名分不清要改哪一份，其中一个的群名片也是它时一样
     merged = [_person("10001", "甲甲", cards={"g1": "老王"}), {**_person("10002", "乙乙"), "individual_id": "ind-10001"}]
     same = {"10001": "老王", "10002": "老王"}
     assert "不止一个" in resolve(merged, same, {}, "老王")
-    assert resolve(merged, same, {}, "老王", group_id="g1") == "10001"
+    assert "不止一个" in resolve(merged, same, {}, "老王", group_id="g1")
     assert resolve(merged, same, {}, "乙乙") == "10002"
     # 宿主不认识、只有档案的人：账号和存的名字都找得到，除非现在有人叫这个名字
     assert resolve(two, {}, {"10009": "10009"}, "10009") == "10009"
@@ -1863,6 +1867,7 @@ def test_a_name_of_now_beats_a_remembered_one() -> None:
 
 def _scored(host: _FakeHost, target: str, **kwargs: object) -> tuple[str, str]:
     """在群里给 target 打 9 分，返回 (分数变了的人的账号, 工具的回答)。"""
+    host.group_id = str(kwargs.get("group_id", "g1"))
     inst = _plugin_on(host)
     answer = asyncio.run(inst.set_score(value=9, target=target, **{"group_id": "g1", "stream_id": "s1", **kwargs}))
     changed = [user_id for _pid, _platform, user_id, _name in inst._store._identities_sync()]
@@ -1886,9 +1891,8 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     user_id, answer = scored("老王", first, second)
     assert user_id == "10001" and "老王" in answer and "小明" not in answer, answer
     assert scored("阿强", first, second)[0] == "10002", "没有别人叫阿强，旧昵称还找得到 ta"
-    # 只有 10002 说过话：不知道 10001 改了名，两个人都叫小明，谁也不改
-    user_id, answer = scored("小明", second)
-    assert user_id == "" and "不止一个" in answer and "账号" in answer, answer
+    # 只有 10002 在这里说过话：叫小明的是 ta，没来过的 10001 不算
+    assert scored("小明", second)[0] == "10002"
     # 只有 10001 说过话，没有别人叫小明：新旧昵称都是 ta
     assert scored("小明", first)[0] == scored("老王", first)[0] == "10001"
     # 没人说过话，或者不知道是哪个聊天：照人物表
@@ -1905,7 +1909,7 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
         asyncio.run(_plugin_on(host).cmd_card(platform="qq", group_id="g1", stream_id="s1", **who))
         assert "老王" in host.sent[-1][1] and "小明" not in host.sent[-1][1], host.sent
     # 私聊里对方改叫小明了，同样不会记到 10001 头上
-    assert scored("小明", second, **private)[0] == ""
+    assert scored("小明", second, **private)[0] == "10002"
 
     # 以最新的一条为准；通知里的昵称可能是旧的，跟账号一样的不是昵称
     for later in (("10002", "阿强", "[通知] 阿强戳了戳麦麦"), ("10002", "10002", "晚安"), ("10002", "", "晚安")):
@@ -1930,15 +1934,78 @@ def test_a_nickname_belongs_to_who_carries_it_now() -> None:
     merged = [_person("10001", "小明"), {**_person("10002", "阿强"), "individual_id": "ind-10001"}]
     user_id, answer = _scored(_FakeHost(people=merged, messages=[first]), "小明")
     assert user_id == "" and "不止一个" in answer, (user_id, answer)
-    # 只打过命令、没有卡片的人不在名单上，ta 现在叫小明也算数：旧昵称不再认给原来的人
-    user_id, answer = scored("小明", first, ("10009", "小明", "/卡片"))
-    assert user_id == "" and "找不到" in answer, (user_id, answer)
+    # 只打过命令、还没有卡片的人，现在叫小明的是 ta
+    assert scored("小明", first, ("10009", "小明", "/卡片"))[0] == "10009"
     # 别人在别的群里的名片叫小明，在这个群不算：旧昵称还找得到 ta
     carded = [people[0], _person("10002", "阿强", cards={"g2": "小明"})]
     assert _scored(_FakeHost(people=carded, messages=[first]), "小明")[0] == "10001"
     old = [{k: v for k, v in p.items() if k != "individual_id"} for p in people]  # 1.4.0 及以前的宿主
     assert _scored(_FakeHost(people=old, messages=(first, second)), "小明")[0] == "10002"
     print("ok: a nickname belongs to who carries it now")
+
+
+def test_a_group_card_does_not_win_over_a_nickname() -> None:
+    """谁都能把群名片改成别人的昵称：那就是两个人都叫这个名字，谁也不改。没带群名片的消息说明现在没有名片。"""
+    people = [_person("10001", "阿强", cards={"g1": "小明"}), _person("10002", "小明")]
+    worn, off = ("10001", "阿强", "早", "小明"), ("10001", "阿强", "早", None)
+    other = ("10002", "小明", "早上好", None)
+
+    def scored(target: str, *messages: tuple[object, ...]) -> tuple[str, str]:
+        return _scored(_FakeHost(people=people, messages=messages), target)
+
+    # 群名片是 10001 故意换的，或者早就取消了、适配器还照旧发来：都一样
+    user_id, answer = scored("小明", worn, other)
+    assert user_id == "" and "不止一个" in answer, (user_id, answer)
+    # 取消了：宿主的人物表里还留着，但现在叫小明的只有 10002；没有别人叫过它时，仍找得到用过它的人
+    assert scored("小明", worn, off, other)[0] == "10002"
+    assert _scored(_FakeHost(people=people[:1], messages=[off]), "小明")[0] == "10001"
+    # 换成了别的名片：新的是现在的称呼，旧的只是记着的；卡片上只写新的，别的群里的照旧
+    people = [_person("10001", "阿强", cards={"g1": "小明", "g2": "阿明"})]
+    changed = ("10001", "阿强", "早", "强哥")
+    assert scored("强哥", worn, changed)[0] == scored("小明", worn, changed)[0] == "10001"
+    for message, cards in ((changed, "强哥、阿明"), (off, "阿明")):
+        inst = _plugin_on(_FakeHost(people=people, messages=[worn, message]))
+        assert asyncio.run(inst._person_from_user("qq", "10001", "s1")).group_cardname == cards
+    print("ok: a group card does not win over a nickname")
+
+
+def test_who_wrote_here_is_known_by_what_their_messages_show() -> None:
+    """最近在这里发过消息的人，现在叫什么看 ta 最新的一条；其余的人只有记着的称呼，没人现在叫它时才用。"""
+    people = [_person("10001", "小明"), _person("10002", "阿强"), _person("10003", "小明", cards={"g2": "小明"})]
+    renamed = ("10001", "老王", "早")
+
+    def scored(target: str, *messages: tuple[object, ...], **kwargs: object) -> tuple[str, str]:
+        return _scored(_FakeHost(people=people, messages=messages), target, **kwargs)
+
+    # 别的群里也有个小明，没来过这里：不妨碍这里的小明
+    assert scored("小明", ("10001", "小明", "早"))[0] == "10001"
+    # 这里的小明改了名，现在没人叫小明；第一次见到时叫小明的有两个，都可能早就不叫了
+    user_id, answer = scored("小明", renamed)
+    assert user_id == "" and "不止一个" in answer, (user_id, answer)
+    # 只差大小写的两个人都在说话：一字不差的那个就是
+    two = [("10001", "Kes", "早"), ("10002", "kes", "早")]
+    kes = [_person("10001", "Kes"), _person("10002", "阿强")]
+    assert _scored(_FakeHost(people=kes, messages=two), "kes")[0] == "10002"
+    # 更早的消息里用过的名字也记着，有人现在叫它就不算了
+    before = ("10002", "强强", "在")
+    assert scored("强强", before, ("10002", "阿强", "在"))[0] == "10002"
+    assert scored("强强", before, ("10002", "阿强", "在"), ("10001", "强强", "早"))[0] == "10001"
+    # 1.4.0 及以前的宿主没有 individual_id：一个人的别名，不会因为是另一个人第一次的昵称就不算别名
+    old = [_person("10001", "小红", name="小明"), _person("10002", "小明")]
+    for person in old:
+        del person["individual_id"]
+    assert _scored(_FakeHost(people=old, messages=[("10002", "阿强", "在")]), "小明")[0] == "10001"
+
+    # 只打过命令、还没有卡片的人：提示词里有 ta 现在的昵称，长期记忆只按账号找，那个昵称可能是别人记事用的
+    host = _FakeHost(people=people, memories=["小明怕黑"], messages=[("10009", "小明", "/卡片")])
+    inst = _plugin_on(host)
+
+    async def first_card() -> None:
+        await inst._load_or_create(await inst._person_from_user("qq", "10009", "s1"), "s1")
+
+    asyncio.run(first_card())
+    assert "平台昵称：小明" in host.prompts[0] and "小明怕黑" not in host.prompts[0] and set(host.queries) == {"10009"}
+    print("ok: who wrote here is known by what their messages show")
 
 
 def test_a_given_alias_outlives_a_new_nickname() -> None:
@@ -1971,18 +2038,15 @@ def test_a_given_alias_outlives_a_new_nickname() -> None:
     # 没人起过别名：宿主照抄的那个跟旧昵称一起旧了，不再当别名显示
     detail, prompt, card = seen(*messages)
     assert "老王 的好感度档案" in detail and "小明" not in detail and "小明" not in card
-    assert "小明怕黑" in prompt and "以前的称呼：小明" in prompt
-    assert "麦麦记事时用的名字" not in prompt, "身份信息里已经列了"
-    # 小明现在是别人的昵称：麦麦记 10001 的事仍用小明，那些还是 ta 的；提示词只说这是记事时的叫法
+    old_name = "- 以前的称呼（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）：小明\n"
+    assert "小明怕黑" in prompt and old_name in prompt
+    # 小明现在是别人的昵称：麦麦记 10001 的事仍用小明，那些还是 ta 的
     both = (*messages, ("10002", "小明", "早上好"))
     prompt = seen(*both)[1]
-    assert "小明怕黑" in prompt and "以前的称呼：小明" not in prompt and "阿强爱吃辣" not in prompt
-    line = next((line for line in prompt.splitlines() if "麦麦记事时用的名字" in line), "")
-    assert line.endswith("：小明") and "可能是别人" in line, line
+    assert "小明怕黑" in prompt and old_name in prompt and "阿强爱吃辣" not in prompt
     # 现在叫小明的是 10002：麦麦记 ta 的事仍用阿强，拿不到 10001 的
     prompt = seen(*both, who="10002")[1]
     assert "阿强爱吃辣" in prompt and "小明怕黑" not in prompt
-    assert "麦麦记事时用的名字" not in seen(*both, alias="明哥")[1], "另起过别名的，记事用的是别名"
     print("ok: a given alias outlives a new nickname")
 
 
@@ -2078,11 +2142,7 @@ def test_the_prompts_forbid_making_things_up() -> None:
 
 def test_only_names_that_can_point_at_the_person_are_searched() -> None:
     """符号拼的称呼认不出人；ta 以前用过、现在归了别人的名字不能再拿来认 ta。"""
-    signs = affinity.PersonRef(
-        person_id="p", platform="qq", user_id="99", user_nickname="。。", person_name="……",
-        group_cardnames=["❤️", "A.", "7号"],
-    )
-    assert affinity._identifying_names(signs) == ["7号", "99"]
+    assert affinity._identifying_names(["……", "。。", "❤️", "A.", "7号", "99"]) == ["7号", "99"]
 
     def prompts(nickname_of_other: str = "小刚", alias_of_third: str = "小红") -> tuple[str, str]:
         """刷新和微调的提示词。ta 建档时别名「阿明」、卡片存的是「旧名」，现在叫「明哥」。"""
@@ -2250,6 +2310,8 @@ def main() -> None:
     test_digits_are_an_account_only_when_somebody_has_it()
     test_a_name_of_now_beats_a_remembered_one()
     test_a_nickname_belongs_to_who_carries_it_now()
+    test_a_group_card_does_not_win_over_a_nickname()
+    test_who_wrote_here_is_known_by_what_their_messages_show()
     test_a_given_alias_outlives_a_new_nickname()
     test_unreadable_messages_stop_only_what_goes_by_name()
     test_somebody_the_host_does_not_know_keeps_a_card()

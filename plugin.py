@@ -28,7 +28,6 @@ import shutil
 import sqlite3
 import tomllib
 from base64 import b64decode, b64encode
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -418,9 +417,7 @@ def _collect_person_identity_items(ref: PersonRef) -> list[tuple[str, str]]:
         label = f"群名片（群 {group_id}）" if group_id else "群名片"
         add_name(label, card)
     for name in ref.remembered_names:
-        add_name("以前的称呼", name)
-    # 到这里还没列出来的，是现在有别人叫这个名字了：只说它是记事的叫法，免得模型把聊天里的那个人当成 ta
-    add_name("麦麦记事时用的名字（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）", ref.fact_name)
+        add_name("以前的称呼（长期记忆和旧笔记里，这个名字指的就是 ta；最近聊天里叫这个名字的可能是别人）", name)
     person_id = str(ref.person_id or "").strip()
     if person_id and person_id != user_id:
         items.append(("内部人物 ID", person_id))
@@ -1922,13 +1919,14 @@ class PersonRef:
     platform: str
     user_id: str
     user_nickname: str = ""
-    person_name: str = ""  # 麦麦现在给 ta 起的别名
-    fact_name: str = ""  # 麦麦记事时用的名字：长期记忆按它写，昵称换了（上面清空了）也不变
-    # 记着的旧称呼：建档时的别名和昵称、档案里存的名字。现在归了别人的不在里面（见 _known_people）
+    person_name: str = ""  # 另外给 ta 起的别名；宿主建档时照抄昵称的那个不算
+    # 现在的称呼：另起的别名；最近在这个聊天里发过消息的，还有最新一条里的昵称和群名片
+    names_now: list[str] = field(default_factory=list)
+    # 记着的称呼，可能旧了：宿主人物表里的、档案里存的、更早的消息里的
     remembered_names: list[str] = field(default_factory=list)
     individual_id: str = ""  # 宿主里合并过的几个账号共用一个
     registered: bool = False  # 宿主的人物表里有 ta；只打过命令的人没有
-    group_cardnames: list[str] = field(default_factory=list)
+    recent: bool = False  # 最近在这个聊天里发过消息
     group_cardname_entries: list[tuple[str, str]] = field(default_factory=list)
     memory_points: list[str] = field(default_factory=list)
 
@@ -1937,19 +1935,10 @@ class PersonRef:
         names = (self.person_name, self.user_nickname, *self.remembered_names, self.user_id)
         return next(filter(None, names), self.person_id)
 
-    def current_names(self, group_id: str = "") -> list[str]:
-        """ta 现在的称呼：别名、平台昵称、群名片。给了 group_id 时，别的群里的名片不算。"""
-        cards = [
-            card
-            for card_group, card in self.group_cardname_entries
-            if not (group_id and card_group and card_group != group_id)
-        ]
-        return [name for name in (self.person_name, self.user_nickname, *cards) if name]
-
     @property
     def group_cardname(self) -> str:
         """全部群名片合并为一行（顿号分隔），供 LLM 提示词等使用。"""
-        return "、".join(self.group_cardnames) if self.group_cardnames else ""
+        return "、".join(dict.fromkeys(card for _, card in self.group_cardname_entries))
 
 
 @dataclass(frozen=True)
@@ -1991,17 +1980,16 @@ def _message_timestamp(msg: Mapping[str, Any]) -> float:
         return 0.0
 
 
-def _message_user(msg: Mapping[str, Any]) -> tuple[str, str, str, str]:
-    """发送者的 (平台, 账号, 昵称, 群名片)；没有的是空串。"""
+def _message_user(msg: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    """发送者的 (平台, 账号, 昵称, 群名片) 和所在的群号；没有的是空串。"""
     info = msg.get("message_info") if isinstance(msg.get("message_info"), Mapping) else {}
-    user = info.get("user_info") if isinstance(info, Mapping) else {}
-    if not isinstance(user, Mapping):
-        user = {}
+    user = info.get("user_info") if isinstance(info.get("user_info"), Mapping) else {}
+    group = info.get("group_info") if isinstance(info.get("group_info"), Mapping) else {}
     platform = str(msg.get("platform") or "").strip()
     user_id = str(user.get("user_id") or msg.get("user_id") or "").strip()
     nickname = str(user.get("user_nickname") or "").strip()
     cardname = str(user.get("user_cardname") or "").strip()
-    return platform, user_id, nickname, cardname
+    return platform, user_id, nickname, cardname, str(group.get("group_id") or "").strip()
 
 
 def extract_speakers_newest_first(
@@ -2016,7 +2004,7 @@ def extract_speakers_newest_first(
         # 通知不算发言：有的适配器给通知填缓存着、再不更新的旧昵称
         if not isinstance(item, Mapping) or item.get("is_notify"):
             continue
-        platform, user_id, nickname, cardname = _message_user(item)
+        platform, user_id, nickname, cardname, _ = _message_user(item)
         if not user_id or user_id == bot:
             continue
         name = nickname or cardname or user_id
@@ -2574,15 +2562,15 @@ class AffinityPlugin(MaiBotPlugin):
         person_id = await self.ctx.person.get_id(platform, user_id)
         if not person_id:
             return None
-        people = await self._known_people(await self._recent_nicknames(stream_id))
+        people = await self._known_people(await self._people_here(stream_id))
         return people.get(person_id) or PersonRef(
             person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id
         )
 
-    async def _recent_nicknames(self, stream_id: str) -> Optional[dict[tuple[str, str], str]]:
-        """最近在这个聊天里发过消息的人现在的昵称：{(平台, 账号): 最新一条消息里的昵称}。读不到时返回 None。
+    async def _people_here(self, stream_id: str) -> Optional[dict[tuple[str, str], list[tuple[str, str, str]]]]:
+        """最近在这个聊天里发过消息的人：{(平台, 账号): ta 用过的 (昵称, 群名片, 群号)，最新的在前}。读不到时返回 None。
 
-        宿主人物表里的昵称停在第一次见到 ta 的时候，消息里带的才是发送者当时的。
+        宿主人物表里的昵称停在第一次见到 ta 的时候，取消了的群名片也还留着；消息里带的才是发送者当时的。
         不算数的：机器人自己的消息（宿主填的是配置里的名字）；通知（有的适配器填缓存着的旧昵称）；
         跟账号一样的昵称（适配器拿不到昵称时拿账号顶替）。
         """
@@ -2598,86 +2586,87 @@ class AffinityPlugin(MaiBotPlugin):
             raw = exc
         messages = _unwrap_list_result(raw)
         if messages is None:
-            self.ctx.logger.warning("读不到最近的消息，不知道大家现在的昵称 stream=%s: %s", stream_id, raw)
+            self.ctx.logger.warning("读不到最近的消息，不知道大家现在的称呼 stream=%s: %s", stream_id, raw)
             return None
-        nicknames: dict[tuple[str, str], str] = {}
-        for msg in messages:  # 宿主按从旧到新给，后来的盖掉先前的
-            platform, user_id, nickname, _ = _message_user(msg)
+        here: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        for msg in reversed(messages):  # 宿主按从旧到新给
+            platform, user_id, nickname, cardname, group_id = _message_user(msg)
             if nickname and nickname != user_id and not msg.get("is_notify"):
-                nicknames[platform, user_id] = nickname
-        return nicknames
+                used = here.setdefault((platform, user_id), [])
+                if (nickname, cardname, group_id) not in used:
+                    used.append((nickname, cardname, group_id))
+        return here
 
     async def _known_people(
-        self, nicknames: Optional[Mapping[tuple[str, str], str]], group_id: str = ""
+        self, here: Optional[Mapping[tuple[str, str], list[tuple[str, str, str]]]] = None, group_id: str = ""
     ) -> dict[str, PersonRef]:
-        """可能被提到的所有人，按 person_id 一人一条：宿主人物表里的，加上只有档案的（只打过命令的人）。
+        """可能被提到的所有人，按 person_id 一人一条：宿主人物表里的、只有档案的，加上最近在这里发过消息的。
 
-        nicknames 是 _recent_nicknames 给的：最近说过话的人，昵称以那里的为准，其余的人以人物表为准。
-        建档时的别名和昵称、档案里存的名字只是记着的旧称呼，现在归了别人就去掉；给了 group_id 时别的群里的名片不算。
+        here 是 _people_here 给的：只有这些人知道现在叫什么，其余的人只有记着的称呼。给了 group_id 时，别的群里的名片不算称呼。
         不设条数上限：漏掉一个人，就会把重名当成唯一。读不到人物表时报错，不当作「没有这个人」。
         """
         assert self._store is not None
-        nicknames = nicknames or {}
         rows = await self._read_table("PersonInfo")
         # PersonInfo 的 person_name 停在建档时，现在的别名在 Individual；1.4.0 及以前没有这张表，person_name 就是现在的
         individuals = await self._read_table("Individual") if any(row.get("individual_id") for row in rows) else []
         aliases = {row["individual_id"]: str(row.get("display_name") or "").strip() for row in individuals}
-        accounts = Counter(str(row.get("individual_id") or row["person_id"]) for row in rows)
+        # 宿主建档时拿昵称当别名：别名等于 ta 某个账号第一次的昵称，就不是谁另外起的。合并过的几个账号共用一个别名
+        copied = {
+            (str(row.get("individual_id") or row["person_id"]), str(row.get("user_nickname") or "").strip())
+            for row in rows
+        }
         people: dict[str, PersonRef] = {}
+        keepers: dict[str, set[str]] = {}  # 宿主记着的称呼（现在的别名、第一次的昵称、群名片）是谁的
         for row in rows:
             person_id = str(row["person_id"])
             individual_id = str(row.get("individual_id") or person_id)
-            platform = str(row.get("platform") or "qq")
-            user_id = str(row.get("user_id") or "")
             registered_name = str(row.get("person_name") or "").strip()
-            first_nickname = str(row.get("user_nickname") or "").strip()
+            nickname = str(row.get("user_nickname") or "").strip()
             alias = aliases.get(row.get("individual_id")) or registered_name
-            fact_name = alias or first_nickname  # 宿主写人物事实时用的就是这个
-            nickname = nicknames.get((platform, user_id), first_nickname)
-            if nickname != first_nickname and alias == first_nickname and accounts[individual_id] == 1:
-                # 宿主建档时拿昵称当别名；没有人另外起过，它就跟那个昵称一起旧了。合并过的几个账号共用别名，不跟其中一个走
-                alias = ""
+            cards = _parse_group_cardname_entries(row.get("group_cardname"))
+            names = [alias, nickname, *(card for group, card in cards if not (group_id and group and group != group_id))]
+            for name in names:
+                keepers.setdefault(name.casefold(), set()).add(individual_id)
             people[person_id] = PersonRef(
                 person_id=person_id,
-                platform=platform,
-                user_id=user_id,
+                platform=str(row.get("platform") or "qq"),
+                user_id=str(row.get("user_id") or ""),
                 user_nickname=nickname,
-                person_name=alias,
-                fact_name=fact_name,
-                remembered_names=[registered_name, first_nickname],
+                person_name="" if (individual_id, alias) in copied else alias,
+                remembered_names=[*names, registered_name],
                 individual_id=individual_id,
                 registered=True,
-                group_cardnames=_parse_group_cardnames(row.get("group_cardname")),
-                group_cardname_entries=_parse_group_cardname_entries(row.get("group_cardname")),
+                group_cardname_entries=cards,
             )
         for person_id, platform, user_id, stored_name in await self._store.identities():
             ref = people.setdefault(
-                person_id,
-                PersonRef(
-                    person_id=person_id,
-                    platform=platform,
-                    user_id=user_id,
-                    user_nickname=nicknames.get((platform, user_id), ""),
-                    individual_id=person_id,
-                ),
+                person_id, PersonRef(person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id)
             )
             ref.remembered_names.append(stored_name.strip())
-
-        bearers: dict[str, set[str]] = {}
         for ref in people.values():
-            for name in ref.current_names(group_id):
-                bearers.setdefault(name.casefold(), set()).add(ref.individual_id)
-        listed = {(ref.platform, ref.user_id) for ref in people.values()}
-        for account, name in nicknames.items():
-            if account not in listed:  # 只打过命令、没有卡片的人现在叫这个名字：谁记着它都不算数了
-                bearers.setdefault(name.casefold(), set())
-
-        for ref in people.values():
+            # 只有建档时的别名或档案里存的名字这样说、宿主却记着是别人的，不认给 ta：写在这个名字下的记忆是那个人的
             ref.remembered_names = [
                 name
                 for name in ref.remembered_names
-                if name and ref.individual_id in bearers.get(name.casefold(), {ref.individual_id})
+                if name and ref.individual_id in keepers.get(name.casefold(), {ref.individual_id})
             ]
+            ref.names_now = [ref.person_name] if ref.person_name else []
+
+        accounts = {(ref.platform, ref.user_id): ref for ref in people.values()}
+        for (platform, user_id), used in (here or {}).items():
+            ref = accounts.get((platform, user_id))
+            if ref is None:  # 只打过命令的人，宿主不登记
+                person_id = await self.ctx.person.get_id(platform, user_id)
+                ref = people.setdefault(
+                    person_id, PersonRef(person_id=person_id, platform=platform, user_id=user_id, individual_id=person_id)
+                )
+            ref.recent = True
+            ref.user_nickname, card, group = used[0]
+            ref.names_now += filter(None, (ref.user_nickname, card))
+            ref.remembered_names += [name for older in used[1:] for name in older[:2] if name]
+            # 最新一条没带群名片，就是现在没有：取消了名片，宿主不会记下来
+            others = [entry for entry in ref.group_cardname_entries if entry[0] != group]
+            ref.group_cardname_entries = [(group, card), *others] if card else others
         return people
 
     async def _read_table(self, model_name: str) -> list[Mapping[str, Any]]:
@@ -2761,13 +2750,14 @@ class AffinityPlugin(MaiBotPlugin):
         cold = self.config.cold_start
         per_limit = _eint(cold.memory_search_limit, DEFAULT_MEMORY_SEARCH_LIMIT, minimum=1)
         max_items = _eint(cold.memory_max_items, DEFAULT_MEMORY_MAX_ITEMS, minimum=1)
-        people = await self._known_people(None)
-        names = _identifying_names(people.get(ref.person_id, ref))
+        people = await self._known_people()
+        known = people.get(ref.person_id)  # 只打过命令、还没有卡片的人不在里面：麦麦没给 ta 记过事，只按账号找
+        names = _identifying_names([*(known.remembered_names if known else []), ref.user_id])
         other_names = [
             name
             for other in people.values()
             if other.individual_id != ref.individual_id
-            for name in (*other.current_names(), *other.remembered_names)
+            for name in other.remembered_names
         ]
         merged: list[str] = []
         for query in names:
@@ -2801,41 +2791,28 @@ class AffinityPlugin(MaiBotPlugin):
     ) -> tuple[Optional[PersonRef], str]:
         """文字指称的人，返回 (人物, 错误说明)。对得上不止一个人时谁也不选，否则分数和笔记会记到另一个人头上。
 
-        依次是：宿主认识的账号；ta 现在的称呼（一字不差的优先于忽略大小写的）；最后才是记着的旧称呼，
-        和只有档案的人的账号。昵称可以是「2333」；随手打的数字不能建出一个没有人的档案。
+        依次是：有人用着的账号；现在的称呼；没有人现在叫这个名字，才看记着的称呼和只有档案的人的账号。
+        昵称可以是「2333」；随手打的数字不能建出一个没有人的档案。
         """
         name = _normalize_person_target(text)
-        nicknames = await self._recent_nicknames(stream_id)
-        people = await self._known_people(nicknames, group_id)
+        here = await self._people_here(stream_id)
+        people = await self._known_people(here, group_id)
         account = people.get(await self.ctx.person.get_id(platform, name)) if name else None
-        if account is not None and account.registered:
+        if account is not None and (account.registered or account.recent):
             return account, ""
-        if nicknames is None:
+        if here is None:
             return None, (
                 f"读不到最近的消息，分不清现在谁叫「{name}」，什么都没有做。"
                 "请改用对方的账号（QQ 号）；用命令时也可以 @ 对方。"
             )
 
-        everybody = people.values()
-        matches = (
-            [ref for ref in everybody if name in ref.current_names(group_id)]
-            or [ref for ref in everybody if any(_names_equal(name, own) for own in ref.current_names(group_id))]
-            or [
-                ref
-                for ref in everybody
-                if any(_names_equal(name, own) for own in (*ref.remembered_names, ref.user_id, ref.person_id))
-            ]
+        def called(names_of: Callable[[PersonRef], list[str]]) -> list[PersonRef]:
+            alike = [ref for ref in people.values() if any(_names_equal(name, own) for own in names_of(ref))]
+            return [ref for ref in alike if name in names_of(ref)] or alike  # 一字不差的优先于忽略大小写的
+
+        matches = called(lambda ref: ref.names_now) or called(
+            lambda ref: [*ref.remembered_names, ref.user_id, ref.person_id]
         )
-        if len(matches) > 1 and group_id:
-            # 恰好一人的本群名片就是这个名字，那就是 ta。有别的名片不算：
-            # 没设名片的人在群里显示的是昵称，宿主也不给 ta 记名片。
-            here = [
-                ref
-                for ref in matches
-                if any(group == group_id and _names_equal(card, name) for group, card in ref.group_cardname_entries)
-            ]
-            if len(here) == 1:
-                matches = here
         if len(matches) > 1:
             card_hint = "或 ta 在本群的群名片" if group_id else ""
             return None, (
@@ -3439,7 +3416,7 @@ class AffinityPlugin(MaiBotPlugin):
             lines.append(f"- QQ 昵称：{ref.user_nickname}")
         if ref.person_name:
             lines.append(f"- 别名：{ref.person_name}")
-        if ref.group_cardnames:
+        if ref.group_cardname:
             lines.append(f"- 群名片：{ref.group_cardname}")
         lines.append(
             f"- **{self._total_label}：{_fmt_num(record.total)}**"
@@ -4286,7 +4263,7 @@ def _parse_memory_points(raw: Any) -> list[str]:
     return []
 
 
-def _identifying_names(ref: PersonRef) -> list[str]:
+def _identifying_names(values: Sequence[str]) -> list[str]:
     """能在一句话里认出这个人的称呼和账号；既用来检索长期记忆，也用来挑出说到 ta 的条目。
 
     字母、数字或汉字不足两个的称呼不算：「安」会命中「晚安」「安静」，「。。」会命中任何带省略的话，
@@ -4294,14 +4271,7 @@ def _identifying_names(ref: PersonRef) -> list[str]:
     """
     names: list[str] = []
     seen: set[str] = set()
-    for value in (
-        ref.display_name,
-        ref.person_name,
-        ref.user_nickname,
-        *ref.group_cardnames,
-        *ref.remembered_names,
-        ref.user_id,
-    ):
+    for value in values:
         name = value.strip()
         if sum(ch.isalnum() for ch in name) < 2 or name.casefold() in seen:
             continue
@@ -4423,34 +4393,6 @@ def _memory_points_from_profile(profile: Mapping[str, Any]) -> list[str]:
         if len(points) >= 12:
             break
     return points
-
-
-def _parse_group_cardnames(raw: Any) -> list[str]:
-    """从 PersonInfo 的 group_cardname 字段解析全部群名片。"""
-    if raw is None:
-        return []
-    parsed: Any = raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return [raw.strip()]
-    names: list[str] = []
-    if isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, Mapping):
-                name = str(item.get("group_cardname") or "").strip()
-            else:
-                name = str(item or "").strip()
-            if name and name not in names:
-                names.append(name)
-    elif isinstance(parsed, Mapping):
-        name = str(parsed.get("group_cardname") or "").strip()
-        if name:
-            names.append(name)
-    elif isinstance(parsed, str) and parsed.strip():
-        names.append(parsed.strip())
-    return names
 
 
 def create_plugin() -> AffinityPlugin:
