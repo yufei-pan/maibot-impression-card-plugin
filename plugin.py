@@ -431,7 +431,7 @@ def _format_person_identities(ref: PersonRef) -> str:
     items = _collect_person_identity_items(ref)
     if not items:
         return f"（除称呼「{ref.display_name}」外暂无更多身份信息）"
-    lines = [f"以下昵称、号码、群名片等均指同一人「{ref.display_name}」："]
+    lines = [f"以下昵称、号码、群名片等均指同一人「{ref.display_name}」（号码和 ID 只用来认人，不要写进简介）："]
     lines.extend(f"- {label}：{value}" for label, value in items)
     return "\n".join(lines)
 

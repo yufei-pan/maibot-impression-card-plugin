@@ -381,7 +381,7 @@ def test_helpers() -> None:
     assert "DUser" in identities
     assert "demonte" in identities
     assert "群 111" in identities
-    assert "均指同一人" in identities
+    assert "均指同一人" in identities and "不要写进简介" in identities, "账号不该出现在卡片上"
     assert ref.group_cardname == "小麦、大麦、kes"
     entries = affinity._parse_group_cardname_entries(
         '[{"group_cardname": "kes"}, {"group_id": "1", "group_cardname": "小麦"}]'
