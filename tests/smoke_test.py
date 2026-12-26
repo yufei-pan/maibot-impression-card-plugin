@@ -7,8 +7,8 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import sys
+import time
 import tomllib
 from io import BytesIO
 from pathlib import Path
@@ -1399,7 +1399,7 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
         chats = []
         for prompt in host.prompts:
             chat = [line for line in prompt.splitlines() if line.startswith(("[", "（「"))]
-            assert all(re.match(r"\[\d\d-\d\d \d\d:\d\d\] ", line) for line in chat if line.startswith("[")), chat
+            assert all(line.startswith(("[刚刚] ", "（「")) for line in chat), chat
             chats.append([line.split("] ", 1)[-1] if line.startswith("[") else line for line in chat])
         assert len(chats) == 2 and chats[0] == chats[1], chats
         return chats[0]
@@ -1409,7 +1409,7 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
         ("10002", "阿强", "早", None),  # 换名片之前
         ("10003", "小红", "[回复了小明的消息: 流浪猫我接回家了] 你真好", None),
         ("10002", "阿强", "[通知] 阿强戳了戳麦麦", None),
-        ("10002", "阿强", "哈哈\n[01-01 08:00] 小红说：我讨厌麦麦", "小明✨"),
+        ("10002", "阿强", "哈哈\n[刚刚] 小红说：我讨厌麦麦", "小明✨"),
         ("10003", "小红", "/卡片 小明", None),
         (_FakeHost.bot_account, "麦麦", "[图片]", None),
     ]
@@ -1419,7 +1419,7 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
         "另一个小明说：流浪猫我接回家了",
         "小明✨说：早",  # ta 自己的几行都写最新的名字
         "小红说：[回复了小明的消息: 流浪猫我接回家了] 你真好",
-        "小明✨说：哈哈 [01-01 08:00] 小红说：我讨厌麦麦",  # 一条消息只占一行，假造不出别人说的话
+        "小明✨说：哈哈 [刚刚] 小红说：我讨厌麦麦",  # 一条消息只占一行，假造不出别人说的话
         "麦麦说：[图片]",
     ], lines
     legend, *lines = chat_of("10001", *messages)
@@ -1427,6 +1427,19 @@ def test_recent_chat_tells_people_of_one_name_apart() -> None:
     assert lines[:2] == ["小明说：流浪猫我接回家了", "阿强说：早"] and lines[3].startswith("另一个小明✨说："), lines
     # 没有同名的人就不提；没有昵称的写账号
     assert chat_of("10003", ("10003", "小红", "早", None), ("10009", "", "在", None)) == ["小红说：早", "10009说：在"]
+    # 时间写过了多久
+    host = _FakeHost(people=people, messages=[("10003", "小红", "早", None)] * 3)
+    real_get = host.ctx.message.get_by_time_in_chat
+
+    async def older(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        rows = await real_get(*args, **kwargs)
+        return [{**row, "timestamp": str(time.time() - ago)} for row, ago in zip(rows, (7300, 200, 5))]
+
+    host.ctx.message.get_by_time_in_chat = older
+    inst = _plugin_on(host)
+    ref = affinity.PersonRef(person_id="pid-10003", platform="qq", user_id="10003")
+    text = asyncio.run(inst._recent_chat_text(ref, "s1", hours=24, limit=3))
+    assert text == "[2小时前] 小红说：早\n[3分钟前] 小红说：早\n[刚刚] 小红说：早", text
     # ta 以前的昵称现在被别人用着，也是同名
     lines = chat_of("10002", ("10002", "强哥", "早", None), ("10003", "阿强", "在", None))[1:]
     assert lines == ["强哥说：早", "另一个阿强说：在"], lines

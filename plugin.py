@@ -3957,7 +3957,9 @@ class AffinityPlugin(MaiBotPlugin):
             if not isinstance(msg, Mapping) or msg.get("is_command") or msg.get("is_notify"):
                 continue
             _, user_id, nickname, cardname, _ = _message_user(msg)
-            when = time.strftime("%m-%d %H:%M", time.localtime(_message_timestamp(msg)))
+            # 写过了多久，不写几点：宿主的时区不一定是群友那里的，模型却会写进简介（「凌晨还在聊天」）
+            ago = int(now - _message_timestamp(msg)) // 60
+            when = "刚刚" if ago < 1 else f"{ago}分钟前" if ago < 60 else f"{ago // 60}小时前"
             said.append((user_id, cardname or nickname or user_id, when, str(msg.get("processed_plain_text") or "")))
         own_names = [name for user_id, name, _, _ in said if user_id == ref.user_id]
         if not own_names:

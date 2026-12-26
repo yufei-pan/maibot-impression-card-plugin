@@ -26,8 +26,8 @@ entries go last, in the same commit as the change:
 ## 2026-12-26 A chat shown to a model names people by account
 - Changed: the lines in `{recent_chat}` are built by the plugin from the stored messages, no longer by
   the host's `message.build_readable`. A namesake of the person to score is written as `另一个小明`, the
-  person's own lines all carry their newest name, the time is a clock time, one message is one line, and
-  commands and notices are left out.
+  person's own lines all carry their newest name, one message is one line, and commands and notices are
+  left out.
 - Why we had to change: with two people of one name in the chat, the person to score was given what the
   other one had said and done.
 - Original design was wrong because: it checked by account whether the person had spoken at all, then
