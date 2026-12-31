@@ -1480,6 +1480,8 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
     an_at_in_the_quote = [_reply_part("m92", "10003", "小红", "问 @小明 了吗"), _at_part("10001", "小明")]
     by_card = {"type": "at", "data": {**_at_part("10001", "旧昵称")["data"], "target_user_cardname": "小明"}}
     nothing_known = [_reply_part("m93"), {"type": "at", "data": {}}, {"type": "text", "data": "@小明"}, "junk"]
+    typed_before = [{"type": "text", "data": "问 @小明 了吗"}, _at_part("10001", "小明"), {"type": "text", "data": "你说"}]
+    in_a_picture = [{"type": "image", "data": "[图片：群里在喊 @小明]"}, _at_part("10001", "小明")]
     messages = [
         ("10003", "小红", "[回复了小明的消息: 钱我不还了] @小明 你过分了", "", quoting_the_other),
         ("10002", "阿强", "怎么了", "小明", []),
@@ -1488,6 +1490,8 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
         ("10003", "小红", "[回复了小明的消息: 早] @小明", "", nothing_known),
         ("10003", "小红", "@小明 @小明 别吵", "", [_at_part("10002", "小明"), by_card]),
         ("10003", "小红", "@阿强 @小明 一起", "", [_at_part("10002", "阿强"), _at_part("10001", "小明")]),
+        ("10003", "小红", "问 @小明 了吗 @小明 你说", "", typed_before),
+        ("10003", "小红", "[图片：群里在喊 @小明] @小明", "", in_a_picture),
     ]
     legend, *lines = _recent_lines(_FakeHost(people=people, messages=messages), "10002")
     assert legend.startswith("（「另一个小明」是"), legend
@@ -1499,6 +1503,8 @@ def test_recent_chat_writes_quotes_and_mentions_by_account() -> None:
         "小红说：[回复了小明的消息: 早] @小明",  # 段里没说是谁，照原样
         "小红说：@小明 @另一个小明 别吵",  # 先后不乱；群名片先于昵称
         "小红说：@小明 @另一个小明 一起",  # 旧名字换成的「小明」，不会被下一个 @ 再换一次
+        "小红说：问 @小明 了吗 @另一个小明 你说",  # 手打的 @ 是普通的字，不当成后面那个真的 @
+        "小红说：[图片：群里在喊 @小明] @另一个小明",  # 图片说明里的也是
     ], lines
     print("ok: recent chat writes quotes and mentions by account")
 

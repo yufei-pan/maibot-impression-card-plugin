@@ -4031,6 +4031,8 @@ class AffinityPlugin(MaiBotPlugin):
             done = 0  # 各段按先后写进正文，从上一段之后找
             for part in msg.get("raw_message") or ():
                 data = part.get("data") if isinstance(part, Mapping) else None
+                if isinstance(data, str) and (at := text.find(data, done)) >= 0:
+                    done = at + len(data)  # 手打的、图片说明里的「@小明」是普通的字
                 if not isinstance(data, Mapping):
                     continue
                 content = ""
