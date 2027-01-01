@@ -111,8 +111,19 @@
 
 ## 数据存储
 
-- 存于插件目录下的 SQLite（默认 `data/affinity.sqlite3`），按 `person_id` 主键。
+- 存于 MaiBot 给插件的数据目录 `data/plugins/com.0-hz.impression-card/` 下的 SQLite（默认 `affinity.sqlite3`，完整路径看启动日志「印象卡片插件已加载」那一行，在「数据=」后面），按 `person_id` 主键。更新或卸载插件不会动它。
+- MaiBot 1.4.0 起新装的，还有在 WebUI 里新建的 Bot，`plugins/` 和 `data/` 在每个 Bot 自己的 `bots/<编号>/` 下面。用 Docker 的：照官方的 `docker-compose.yml`，日志里的 `/MaiMBot/plugins/` 在宿主机上是 `data/MaiMBot/plugins/`，`/MaiMBot/data/plugins/` 是 `data/MaiMBot-plugin-data/`，`/MaiMBot/bots/` 是 `data/MaiMBot-bots/`。
+- `store_path` 填相对路径的，从这个数据目录算起；填绝对路径的，照填的用。还填着旧默认值 `data/affinity.sqlite3` 的，当作默认。
 - **跨私聊 / 群聊共用一份**：同一个人在哪都查到同一张卡。
+
+0.4.3 及更早把它放在插件目录里（默认 `data/affinity.sqlite3`）。升级后第一次启动会自动搬过来，搬不过去就接着用旧的那份，日志里会说明，下次启动再试。
+
+> [!IMPORTANT]
+> 从 0.4.3 及更早升级前，先把插件目录里的 `data/affinity.sqlite3` 复制一份到插件目录外面（`store_path` 改过的，复制它指的那个文件）。上传 ZIP 或从 Git 仓库覆盖安装、先卸载再安装、自己换掉插件文件夹，还有在 WebUI 里更新没有 `.git` 的插件目录，都可能在新版本启动之前就把旧目录删掉或换掉，新版本只能从空的开始。
+>
+> 更新后卡片没了的：停下 MaiBot，用复制的那份盖掉启动日志里「数据=」后面写的那个文件（文件名照那里的），再启动；更新后才建的卡片不在里面。没有先复制的，看看插件目录旁边的 `.update_backups` 里有没有旧目录；ZIP 覆盖和卸载不留旧目录。
+
+换回 0.4.3 或更早：先把插件换成旧版本，再停下 MaiBot，把 `affinity.sqlite3` 从数据目录移回插件目录的 `data/` 里（没有这个文件夹就新建；旧版本已经启动过的，盖掉它新建的那份。`store_path` 填过别的相对路径的，移回插件目录里同样的位置；这项设置跟着旧目录没了的，先填回去），再启动。
 
 ## 关于「从记忆系统调取信息」
 
@@ -150,7 +161,7 @@
 声明的 `capabilities`（见 `_manifest.json`）全部是 Host SDK 暴露的能力字符串，无一处冗余：
 
 - **`database.get`**：读取 Host 内置 `PersonInfo` 表（身份解析、群名片匹配、`memory_points` 冷启动和刷新）、`Individual` 表（现在的别名；1.4.0 及以前的宿主没有）和 `Messages` 表（按名字只找到一个人时，再看有没有别人最后一次发言时也叫它；每次只取一条消息，只用里面的账号、昵称和群名片）。
-  好感度数据另存于插件自带的本地 SQLite（`data/affinity.sqlite3`），二者不同，`database.get` 仅用于读
+  好感度数据另存于插件自己的本地 SQLite（见上面的「数据存储」），二者不同，`database.get` 仅用于读
   这三张表，**确为必需**。冒烟测试 `test_manifest_capabilities_cover_usage` 会校验声明与源码用量一致。
 - **`person.get_value`**：仅在冷启动和刷新加载长期记忆时读取**唯一一个 key —— `memory_points`**（`PersonInfo`
   里没有该字段时的回退路径），不读取任意 Person 字段。
@@ -180,7 +191,7 @@ LLM 调用（冷启动 / 刷新印象 / 查询微调 / 简介精简）的 `cap.c
 
 ## 安装
 
-1. 把本目录放进（或软链到）`MaiBot/plugins/`。
+1. 把本目录放进（或软链到）`MaiBot/plugins/`（MaiBot 1.4.0 起新装的，还有在 WebUI 里新建的 Bot，是 `MaiBot/bots/<编号>/plugins/`）。
 2. 依赖：`httpx`、`pillow`（见 `_manifest.json`）。卡面中文渲染使用插件内置 `assets/fonts/` 的 Noto Sans SC（woff2），**无需访问 Google Fonts 或外网**。
 3. 启动 MaiBot 自动加载，或在 WebUI 中管理。
 

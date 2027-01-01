@@ -5,7 +5,7 @@ __pycache__/
 .venv/
 venv/
 
-# 运行期生成的好感度数据（不应进入版本库）
+# 0.4.3 及更早把好感度数据放在这里，搬不走时还在（不应进入版本库）
 data/*.sqlite3
 data/*.sqlite3-journal
 data/*.db

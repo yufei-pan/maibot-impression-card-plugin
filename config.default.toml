@@ -29,8 +29,8 @@ config_version = "0.3.0"
 # llm_rpc_timeout_ms = 120000
 # 从配置删除某维度时，是否同时从数据库清掉该维度的历史分值（默认保留）。
 # prune_removed_dimensions = false
-# SQLite 数据文件路径；相对路径基于插件目录解析（跨私聊/群聊共用一份）。
-# store_path = "data/affinity.sqlite3"
+# SQLite 数据文件路径；相对路径从插件的数据目录 data/plugins/com.0-hz.impression-card/ 算起（跨私聊/群聊共用一份）。
+# store_path = "affinity.sqlite3"
 # 管理员 QQ 号列表（字符串）；配合 refresh_admin_only 限制谁可使用 /刷新印象。
 # admin_qq_ids = ["123456789"]
 # 是否仅管理员可使用 /刷新印象（默认 true；/卡片 不受限）。

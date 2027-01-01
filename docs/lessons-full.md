@@ -56,3 +56,16 @@ entries go last, in the same commit as the change:
   months younger, does leave long ones alone.
 - Lesson: an action that works something out again replaces only what it can work out again; text that
   grew bit by bit is changed only by an action that says so.
+
+## 2026-12-31 What a program learned lives outside its code folder
+- Changed: a relative `store_path` counts from the data folder the host gives the plugin, no longer from
+  the plugin folder, and its default is `affinity.sqlite3`. The first start moves the old file there. A
+  setting that still holds the old default means the default.
+- Why we had to change: the host treats a plugin folder as replaceable. An uninstall, or an update from a
+  ZIP file, deletes it, and every card with it.
+- Original design was wrong because: it put the data beside the code, where it was easy to find, without
+  asking who else writes or removes that folder. Moving it later cannot help the updates that replace the
+  folder before the new version runs; those need a copy by hand.
+- Lesson: an install, an update or a removal of the code can replace its whole folder, so keep collected
+  data in the folder the host sets apart for it from the first version, and count relative paths in
+  settings from there.

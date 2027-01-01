@@ -9,7 +9,7 @@
 - 麦麦可调用工具主动发送某人的印象卡片图片（与 /卡片 相同卡面）；
 - 麦麦可追加 / 覆盖人物简介；持久化模式下可累积长文，发卡时 LLM 精简卡面显示，超存储上限才写回精简；
 - 数值无上下限：高分顶出雷达边界、负分穿过圆心凹陷，越界更好玩；
-- 数据存于插件本地 SQLite，按 person_id 主键，跨私聊/群聊共用一份；
+- 数据存于宿主分配的数据目录下的 SQLite，按 person_id 主键，跨私聊/群聊共用一份；
 - 新用户（库中没有）会结合 PersonInfo 印象与最近聊天，由 LLM 冷启动生成参数与简介。
 
 图片支持 animated_webp / static_webp / apng / png / gif / jpg 多格式：
@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import re
 import time
 import shutil
@@ -31,6 +32,7 @@ import unicodedata
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -115,7 +117,8 @@ DEFAULT_PROACTIVE_INTENT_TEMPLATE = """【内部提醒·印象卡片】这不是
 - 什么都不做完全可以。
 """
 DEFAULT_RADAR_TOP_N = 5
-DEFAULT_STORE_PATH = "data/affinity.sqlite3"
+DEFAULT_STORE_PATH = "affinity.sqlite3"  # 在宿主分配的数据目录里
+OLD_DEFAULT_STORE_PATH = "data/affinity.sqlite3"  # 0.4.3 及更早的默认值，在插件目录里
 
 DEFAULT_CARD_TITLE = "{bot_name}的印象档案"
 DEFAULT_CARD_TEMPLATE = "assets/parchment.html"
@@ -1148,7 +1151,7 @@ class GeneralSectionConfig(PluginConfigBase):
     store_path: str | None = Field(
         default=None,
         json_schema_extra={"placeholder": DEFAULT_STORE_PATH},
-        description="SQLite 数据文件路径；相对路径基于插件目录解析（跨私聊/群聊共用）。",
+        description="SQLite 数据文件路径；相对路径从插件的数据目录 data/plugins/com.0-hz.impression-card/ 算起（跨私聊/群聊共用）。",
     )
     admin_qq_ids: list[str] | None = Field(
         default=None,
@@ -1919,6 +1922,36 @@ class AffinityStore:
         await self._run(self._upsert_proactive_last_fired_sync, stream_id, last_fired_at)
 
 
+def _copy_database(source: Path, target: Path) -> None:
+    """整份复制一个数据库，连同还在 WAL 或日志里的内容。写完时已经落盘（SQLite 提交时会刷）。"""
+    for leftover in (target, Path(f"{target}-journal")):
+        leftover.unlink(missing_ok=True)
+    with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target)) as new:
+        # 先拿到读锁：别的程序锁着它时这里等 5 秒就报错，backup 自己会一直等下去
+        old.execute("BEGIN")
+        old.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        old.backup(new)
+
+
+def _same_database(one: Path, other: Path) -> bool:
+    """两个数据库的内容是不是一样。不比文件：复制出来的，文件头里的计数会不同。读不出来的算不一样。"""
+    try:
+        with closing(sqlite3.connect(one)) as a, closing(sqlite3.connect(other)) as b:
+            return list(a.iterdump()) == list(b.iterdump())
+    except sqlite3.Error:
+        return False
+
+
+def _sync_folder(folder: Path) -> None:
+    """让目录里刚改的名字落盘，断电才不会新旧两头落空。Windows 打不开目录，有的文件系统不支持，那就算了。"""
+    with suppress(OSError):
+        handle = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+
+
 # --------------------------------------------------------------------------- #
 # 解析后的目标人物
 # --------------------------------------------------------------------------- #
@@ -2186,7 +2219,7 @@ class AffinityPlugin(MaiBotPlugin):
         self._recent_messages_limit = DEFAULT_RECENT_MESSAGES_LIMIT
         self._llm_rpc_timeout_ms = DEFAULT_LLM_RPC_TIMEOUT_MS
         self._prune_removed = DEFAULT_PRUNE_REMOVED_DIMENSIONS
-        self._store_path = DEFAULT_STORE_PATH
+        self._store_path = OLD_DEFAULT_STORE_PATH
         self._admin_qq_ids = frozenset()
         self._refresh_admin_only = DEFAULT_REFRESH_ADMIN_ONLY
         self._light_refresh_enabled = DEFAULT_LIGHT_REFRESH_ENABLED
@@ -2208,7 +2241,7 @@ class AffinityPlugin(MaiBotPlugin):
             if restored is not None:
                 self.set_plugin_config(restored)
         self._refresh_config()
-        self._store = AffinityStore(self._resolve_store_path())
+        self._store = self._open_store()
         self._restart_proactive_loop()
         self.ctx.logger.info(
             "印象卡片插件已加载：维度=%s，数据=%s",
@@ -2230,11 +2263,10 @@ class AffinityPlugin(MaiBotPlugin):
         if scope != "self":
             return
         self._refresh_config()
-        new_path = self._resolve_store_path()
-        if self._store is None or self._store.path != new_path:
+        if self._store is None or self._store.path not in self._store_places():
             if self._store is not None:
                 self._store.close()
-            self._store = AffinityStore(new_path)
+            self._store = self._open_store()
         self._restart_proactive_loop()
         self.ctx.logger.info("印象卡片插件配置已更新: version=%s", version)
 
@@ -2514,7 +2546,7 @@ class AffinityPlugin(MaiBotPlugin):
         self._recent_messages_limit = _eint(g.recent_messages_limit, DEFAULT_RECENT_MESSAGES_LIMIT, minimum=0)
         self._llm_rpc_timeout_ms = _eint(g.llm_rpc_timeout_ms, DEFAULT_LLM_RPC_TIMEOUT_MS, minimum=1)
         self._prune_removed = _ebool(g.prune_removed_dimensions, DEFAULT_PRUNE_REMOVED_DIMENSIONS)
-        self._store_path = _estr(g.store_path, DEFAULT_STORE_PATH)
+        self._store_path = _estr(g.store_path, OLD_DEFAULT_STORE_PATH)  # 没填和填着旧默认值是一回事
         self._admin_qq_ids = _parse_admin_qq_ids(g.admin_qq_ids)
         self._refresh_admin_only = _ebool(g.refresh_admin_only, DEFAULT_REFRESH_ADMIN_ONLY)
         lr = cfg.light_refresh
@@ -2557,11 +2589,58 @@ class AffinityPlugin(MaiBotPlugin):
             return "刷新印象已限制为仅管理员可用，但尚未配置 admin_qq_ids。"
         return "只有管理员可以使用 /刷新印象 哦。"
 
-    def _resolve_store_path(self) -> Path:
-        candidate = Path(self._store_path).expanduser()
-        if candidate.is_absolute():
-            return candidate.resolve()
-        return (self._plugin_dir / candidate).resolve()
+    def _store_places(self) -> tuple[Path, Path]:
+        """卡片数据库该在哪里，0.4.3 及更早又把它放在哪里。填绝对路径的，两处是同一处（绝对路径接在哪里都是它自己）。"""
+        setting = Path(self._store_path).expanduser()
+        old = self._plugin_dir / setting
+        if setting in (Path(DEFAULT_STORE_PATH), Path(OLD_DEFAULT_STORE_PATH)):
+            setting = Path(DEFAULT_STORE_PATH)
+            if not old.exists():  # 升级时顺手把新默认值填进了配置的，卡片还在旧默认的地方
+                old = self._plugin_dir / OLD_DEFAULT_STORE_PATH
+        return (Path(self.ctx.paths.data_dir) / setting).resolve(), old
+
+    def _open_store(self) -> AffinityStore:
+        """打开卡片数据库；还在插件目录里的先搬走，那个目录在更新或卸载插件时会被整个删掉。"""
+        path, old = self._store_places()
+        if old.exists():
+            path = self._move_store(old, path)
+        for folder in old.parents:  # 搬空了的目录不留下；里面还有东西的，rmdir 不会动它
+            if self._plugin_dir not in folder.resolve().parents:  # 用 .. 指到插件目录外面的不碰
+                break
+            with suppress(OSError):
+                folder.rmdir()
+        return AffinityStore(path)
+
+    def _move_store(self, old: Path, path: Path) -> Path:
+        """把卡片数据库从 old 搬到 path，返回接着该用哪一个。中途断了，下次加载时从头再来。"""
+        if path.exists():
+            if old.samefile(path):  # 填的是绝对路径，或者两个目录是链接、挂载在一起的：没有第二份，不能删
+                return path
+            if not _same_database(old, path):
+                self.ctx.logger.warning(
+                    "有两份印象卡片数据库，内容不同（或有一份读不出来）：用的是 %s，旧的 %s 没有动。"
+                    "不要了就删掉它；要用它，就停下 MaiBot，把前一份另存起来，再拿它盖掉前一份",
+                    path, old,
+                )
+                return path
+        else:
+            temp = path.with_name(f"{path.name}.tmp")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _copy_database(old, temp)
+                os.replace(temp, path)
+            except (OSError, sqlite3.Error) as exc:
+                self.ctx.logger.warning(
+                    "印象卡片数据库没能搬到 %s，先接着用 %s，下次加载时再试: %s", path, old, exc
+                )
+                return old
+            self.ctx.logger.info("已把印象卡片数据库从 %s 搬到 %s", old, path)
+        try:
+            _sync_folder(path.parent)
+            old.unlink()  # 旁边的 -journal、-wal 在读完关闭时 SQLite 已经收走
+        except OSError as exc:
+            self.ctx.logger.warning("印象卡片数据库已在 %s，旧的 %s 没能删掉，可以手动删: %s", path, old, exc)
+        return path
 
     def _resolve_under_plugin(self, raw: str, default: str) -> Path:
         candidate = Path(raw or default).expanduser()

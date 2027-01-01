@@ -2722,6 +2722,332 @@ def test_a_command_answers_when_the_person_table_cannot_be_read() -> None:
     print("ok: a command answers when the person table cannot be read")
 
 
+class _Home:
+    """插件目录和宿主分配的数据目录，像刚从 0.4.3 换上新代码那样：卡片还在插件目录里。"""
+
+    old_default = "data/affinity.sqlite3"
+
+    def __init__(self, store_path: str | None = None) -> None:
+        import shutil
+        import tempfile
+        import weakref
+
+        root = Path(tempfile.mkdtemp(prefix="ic-home-")).resolve()
+        weakref.finalize(self, shutil.rmtree, root, ignore_errors=True)  # 用完就删
+        self.code, self.data = root / "plugins" / "card", root / "data" / "plugins" / "card"
+        self.code.mkdir(parents=True)
+        self.data.mkdir(parents=True)
+        self.store_path = store_path
+        self.warnings: list[str] = []
+
+    def plugin(self):
+        from types import SimpleNamespace
+
+        def warn(text: str, *args: object) -> None:
+            self.warnings.append(text % args)
+
+        def quiet(*_a: object, **_k: object) -> None:
+            return None
+
+        inst = affinity.AffinityPlugin()
+        inst._plugin_dir = self.code
+        cfg = affinity.AffinityPluginConfig().model_dump(mode="python")
+        cfg["general"]["store_path"] = self.store_path
+        cfg["proactive"]["enabled"] = False
+        inst.set_plugin_config(cfg)
+        logger = SimpleNamespace(debug=quiet, info=quiet, warning=warn, error=warn)
+        inst._set_context(SimpleNamespace(logger=logger, paths=SimpleNamespace(data_dir=self.data)))
+        return inst
+
+    def start(self, *more: str) -> tuple[Path, list[str]]:
+        """启动一次，写进 more 里的卡片再关掉：(数据库在哪里, 里面有谁的卡片)。"""
+        self.warnings.clear()
+
+        async def run() -> tuple[Path, list[str]]:
+            inst = self.plugin()
+            await inst.on_load()
+            for name in more:
+                await inst._store.upsert(affinity.AffinityRecord(person_id=name, display_name=name))
+            names = [row[3] for row in await inst._store.identities()]
+            await inst.on_unload()
+            return inst._store.path, names
+
+        return asyncio.run(run())
+
+    def files(self) -> list[str]:
+        """插件目录里剩下的东西，目录也算。"""
+        return sorted(str(path.relative_to(self.code)) for path in self.code.rglob("*"))
+
+
+def _cards(path: Path, *names: str) -> Path:
+    """0.4.3 留下的一个数据库，里面有这些人的卡片。"""
+
+    async def run() -> None:
+        store = affinity.AffinityStore(path)
+        for name in names:
+            await store.upsert(affinity.AffinityRecord(person_id=name, display_name=name, description="记着"))
+        store.close()
+
+    asyncio.run(run())
+    return path
+
+
+def test_the_cards_move_out_of_the_plugin_folder() -> None:
+    """插件目录在更新或卸载时会被整个删掉：第一次启动就把卡片搬到宿主的数据目录，什么也不留下。"""
+    # 没填、填着旧的默认值、升级时顺手填了新的默认值：都是默认
+    for setting in (None, "", _Home.old_default, "./data/affinity.sqlite3", "affinity.sqlite3"):
+        home = _Home(setting)
+        _cards(home.code / home.old_default, "小明", "小红")
+        for _start in range(2):  # 第二次启动时没有东西可搬
+            assert home.start() == (home.data / "affinity.sqlite3", ["小明", "小红"]), setting
+            assert (home.files(), home.warnings) == ([], []), setting
+        assert [path.name for path in home.data.iterdir()] == ["affinity.sqlite3"]
+
+    # 自己填的相对路径：从数据目录算起，文件原来在哪里就从哪里搬
+    for setting in ("affinity.sqlite3", "cards.db", "data/a/cards.db"):
+        home = _Home(setting)
+        _cards(home.code / setting, "小明")
+        assert home.start() == (home.data / setting, ["小明"]) and home.files() == []
+
+    # 新装的没有东西可搬；0.4.3 留下的空目录也收走
+    home = _Home()
+    (home.code / "data").mkdir()
+    assert home.start("小明") == (home.data / "affinity.sqlite3", ["小明"]) and home.files() == []
+    print("ok: the cards move out of the plugin folder")
+
+
+def test_a_store_that_has_only_one_place_is_left_alone() -> None:
+    """绝对路径照旧，在插件目录里也不动；两个目录其实是同一个时，「旧的那份」就是唯一的一份。"""
+    home = _Home()
+    home.store_path = str(_cards(home.code / "kept" / "cards.db", "小明"))
+    assert home.start() == (home.code / "kept" / "cards.db", ["小明"])
+    assert (home.files(), home.warnings) == (["kept", "kept/cards.db"], [])
+
+    home = _Home()
+    (home.code / "data").symlink_to(home.data)
+    _cards(home.data / "affinity.sqlite3", "小明")
+    assert home.start() == (home.data / "affinity.sqlite3", ["小明"]) and home.warnings == []
+    print("ok: a store that has only one place is left alone")
+
+
+def test_an_empty_folder_outside_the_plugin_folder_stays() -> None:
+    """store_path 用 .. 指到插件目录外面的：那里搬空了的目录不是插件的，不能收走。"""
+    home = _Home("../../shared/cards.sqlite3")
+    shared = home.code.parent.parent / "shared"
+    _cards(shared / "cards.sqlite3", "小明")
+    for _start in range(2):  # 第一次启动把它搬空，第二次启动时它本来就空着
+        assert home.start() == ((home.data / home.store_path).resolve(), ["小明"])
+        assert shared.is_dir() and home.warnings == []
+    print("ok: an empty folder outside the plugin folder stays")
+
+
+def test_the_move_takes_what_is_not_in_the_main_file_yet() -> None:
+    """上次被强行关掉时，最后几张卡片可能只在 WAL 里，也可能写了一半、要靠日志退回去。"""
+    import shutil
+    import sqlite3
+
+    for mode in ("wal", "delete"):
+        home = _Home()
+        old = _cards(home.code / home.old_default, "小明", "小红")
+        with sqlite3.connect(old) as connection:
+            connection.execute(f"PRAGMA journal_mode={mode}")
+        connection.execute("PRAGMA cache_size=1")  # 装不下，没提交就先写进文件
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("INSERT INTO affinity (person_id, display_name) VALUES ('p3', '阿强')")
+        if mode == "wal":
+            connection.commit()
+        else:
+            for table in ("more", "still_more"):  # 把改过的那几页挤进文件里
+                connection.execute("UPDATE affinity SET display_name = 'x', description = ?", ("x" * 90_000,))
+                connection.execute(f"CREATE TABLE {table} AS SELECT * FROM affinity")
+        # 趁它开着复制一份，就是强行关掉时磁盘上的样子
+        crashed = home.code / "crashed"
+        shutil.copytree(old.parent, crashed)
+        connection.close()
+        shutil.rmtree(old.parent)
+        crashed.rename(old.parent)
+        expected = ["小明", "小红", "阿强"] if mode == "wal" else ["小明", "小红"]
+        alone = shutil.copyfile(old, home.code.parent / "alone.db")  # 只拿主文件就会错
+        with sqlite3.connect(alone) as connection:
+            assert [row[0] for row in connection.execute("SELECT display_name FROM affinity")] != expected, mode
+        connection.close()
+        assert home.start() == (home.data / "affinity.sqlite3", expected), mode
+        assert (home.files(), home.warnings) == ([], []), mode
+    print("ok: the move takes what is not in the main file yet")
+
+
+def test_a_move_cut_off_anywhere_is_finished_at_the_next_start() -> None:
+    """搬到一半断电：不管断在哪一步，卡片总有完整的一份，下次启动接着搬完。"""
+    import os
+
+    class PowerCut(BaseException):
+        pass
+
+    real = {name: getattr(affinity, name, None) for name in ("_copy_database", "_sync_folder")}
+    folder_calls = {name: getattr(affinity.Path, name) for name in ("unlink", "rmdir")}
+    real_replace = os.replace
+    steps: list[str] = []
+    cut = 0
+
+    def stoppable(name: str, func):
+        def call(*args: object, **kwargs: object) -> object:
+            steps.append(name)
+            if len(steps) == cut:
+                if name == "_copy_database":  # 复制到一半
+                    Path(args[1]).write_bytes(b"SQLite format 3\0" + b"x" * 5000)
+                    Path(f"{args[1]}-journal").write_bytes(b"x" * 600)
+                raise PowerCut
+            return func(*args, **kwargs)
+
+        return call
+
+    def patch(on: bool) -> None:
+        for name, func in real.items():
+            setattr(affinity, name, stoppable(name, func) if on else func)
+        for name, func in folder_calls.items():
+            setattr(affinity.Path, name, stoppable(name, func) if on else func)
+        os.replace = stoppable("replace", real_replace) if on else real_replace
+
+    while True:
+        cut += 1
+        steps.clear()
+        home = _Home()
+        _cards(home.code / home.old_default, "小明", "小红")
+        patch(True)
+        try:
+            assert home.start()[0] == home.data / "affinity.sqlite3", "没有搬"
+            break  # 没有更多的步骤可断了
+        except PowerCut:
+            pass
+        finally:
+            patch(False)
+        assert home.start() == (home.data / "affinity.sqlite3", ["小明", "小红"]), steps
+        assert (home.files(), home.warnings) == ([], []), steps
+        assert [path.name for path in home.data.iterdir()] == ["affinity.sqlite3"], steps
+    assert {"_copy_database", "replace", "_sync_folder", "unlink", "rmdir"} <= set(steps), steps
+    assert steps.index("replace") < steps.index("_sync_folder") < len(steps) - 1 - steps[::-1].index("unlink"), steps
+    print("ok: a move cut off anywhere is finished at the next start")
+
+
+def test_a_second_store_in_the_plugin_folder_is_not_mixed_in() -> None:
+    """两处都有：用新的那份；旧的内容一样才删，不一样或读不出来就留着，日志里两处都写明。"""
+    import sqlite3
+
+    home = _Home()
+    new = home.data / "affinity.sqlite3"
+    old = _cards(home.code / home.old_default, "小明")
+    _cards(new, "小明")
+    assert home.start() == (new, ["小明"])
+    assert (home.files(), home.warnings) == ([], [])
+
+    def kept() -> None:
+        before = old.read_bytes()
+        assert home.start() == (new, ["小明"])
+        assert old.read_bytes() == before
+        assert len(home.warnings) == 1 and str(old) in home.warnings[0], home.warnings
+        assert str(new) in home.warnings[0], home.warnings
+
+    _cards(old, "小红")  # 人不一样
+    kept()
+
+    old.unlink()  # 人一样，有一张卡的笔记不一样
+    _cards(old, "小明")
+    with sqlite3.connect(old) as connection:
+        connection.execute("UPDATE affinity SET description = '改过'")
+    connection.close()
+    kept()
+
+    old.write_text("x" * 5000)  # 旧的读不出来
+    kept()
+    print("ok: a second store in the plugin folder is not mixed in")
+
+
+def test_an_old_store_that_cannot_be_deleted_does_not_stop_the_plugin() -> None:
+    """插件目录只读之类：卡片已经搬到新的地方，旧的删不掉也照常加载，警告一次。"""
+    home = _Home()
+    old = _cards(home.code / home.old_default, "小明")
+    real = affinity.Path.unlink
+
+    def refuse(path: Path, *args: object, **kwargs: object) -> None:
+        if path == old:
+            raise PermissionError(13, "x")
+        real(path, *args, **kwargs)
+
+    affinity.Path.unlink = refuse
+    try:
+        assert home.start("小红") == (home.data / "affinity.sqlite3", ["小明", "小红"])
+    finally:
+        affinity.Path.unlink = real
+    assert len(home.warnings) == 1 and str(old) in home.warnings[0], home.warnings
+    print("ok: an old store that cannot be deleted does not stop the plugin")
+
+
+def test_cards_that_cannot_be_moved_stay_in_use() -> None:
+    """搬不过去（写不进、别的程序正锁着）：接着用旧的那份，警告一次，下次启动再试。绝不从空的开始。"""
+    import sqlite3
+    from functools import partial
+
+    home = _Home()
+    old = _cards(home.code / home.old_default, "小明")
+    home.data.rmdir()
+    home.data.write_text("占着位置，建不了目录")
+    assert home.start("小红") == (old, ["小明", "小红"])
+    assert len(home.warnings) == 1 and str(old) in home.warnings[0], home.warnings
+
+    async def changed_while_running() -> None:
+        """改别的配置不会把正在用的数据库换掉。"""
+        inst = home.plugin()
+        await inst.on_load()
+        store = inst._store
+        await inst.on_config_update("self", {}, "")
+        assert inst._store is store
+        await inst.on_unload()
+
+    asyncio.run(changed_while_running())
+    home.data.unlink()
+
+    holder = sqlite3.connect(old, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    sqlite3.connect = partial(real_connect, timeout=0.05)
+    try:
+        inst = home.plugin()
+        assert inst._refresh_config() is None and inst._open_store().path == old
+    finally:
+        sqlite3.connect = real_connect
+        holder.close()
+
+    assert home.start() == (home.data / "affinity.sqlite3", ["小明", "小红"])
+    assert (home.files(), home.warnings) == ([], [])
+    print("ok: cards that cannot be moved stay in use")
+
+
+def test_a_new_store_path_is_used_at_once() -> None:
+    """在运行中的 MaiBot 上改 store_path：换到新的文件；那个名字的文件还在插件目录里，也先搬过来。"""
+    home = _Home()
+    _cards(home.code / home.old_default, "小明")
+    _cards(home.code / "other.db", "小红")
+
+    async def run() -> None:
+        inst = home.plugin()
+        await inst.on_load()
+        for setting, path, names in (
+            ("affinity.sqlite3", "affinity.sqlite3", ["小明"]),
+            ("other.db", "other.db", ["小红"]),
+            (home.old_default, "affinity.sqlite3", ["小明"]),
+        ):
+            home.store_path = setting
+            inst.set_plugin_config(home.plugin()._plugin_config_data)
+            await inst.on_config_update("self", {}, "")
+            assert inst._store.path == home.data / path, setting
+            assert [row[3] for row in await inst._store.identities()] == names, setting
+        await inst.on_unload()
+
+    asyncio.run(run())
+    assert (home.files(), home.warnings) == ([], [])
+    print("ok: a new store path is used at once")
+
+
 def test_manifest_matches_the_release() -> None:
     """插件仓库不收「永远兼容」式的上限；版本号与更新日志里最新的一版一致。"""
     import json
@@ -2729,7 +3055,7 @@ def test_manifest_matches_the_release() -> None:
 
     manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     changelog = (PLUGIN_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert re.findall(r"^## \[(\d[\d.]*)\]", changelog, re.M)[0] == manifest["version"] == "0.4.3"
+    assert re.findall(r"^## \[(\d[\d.]*)\]", changelog, re.M)[0] == manifest["version"] == "0.4.4"
     assert manifest["host_application"]["max_version"] == "1.5.99"
     assert manifest["sdk"]["max_version"] == "2.24.99"
     print("ok: manifest matches the release")
@@ -2824,6 +3150,15 @@ def main() -> None:
     test_a_key_beats_a_label_of_the_same_name()
     test_the_reminder_uses_the_nickname_of_the_message()
     test_a_command_answers_when_the_person_table_cannot_be_read()
+    test_the_cards_move_out_of_the_plugin_folder()
+    test_a_store_that_has_only_one_place_is_left_alone()
+    test_an_empty_folder_outside_the_plugin_folder_stays()
+    test_the_move_takes_what_is_not_in_the_main_file_yet()
+    test_a_move_cut_off_anywhere_is_finished_at_the_next_start()
+    test_a_second_store_in_the_plugin_folder_is_not_mixed_in()
+    test_an_old_store_that_cannot_be_deleted_does_not_stop_the_plugin()
+    test_cards_that_cannot_be_moved_stay_in_use()
+    test_a_new_store_path_is_used_at_once()
     test_manifest_matches_the_release()
     print("\n全部冒烟测试通过")
 
